@@ -1,0 +1,742 @@
+# NDR Production — consolidated 6-container stack (Phase 1 migration target)
+# Playground (178.105.35.94) -> Production (91.99.219.247), x86_64
+#
+# Containers:
+#   1. hermes            — Hermes bot 1 (agent gateway :8642)
+#   2. hermes-apps       — admin-app + voice + free-whisper + open-webui + oauth2-proxy-chat
+#   3. hermes-automation — n8n (+ worker, queue mode)
+#   4. browser-egress    — smart-browser sidecar (mem-capped, SOCKS -> utilities:1000)
+#   5. hermes-utilities  — tunnel router (SOCKS:1000, relay:8443, API:8742) + gws-service
+#   6. postgres/redis    — shared data stores
+#
+# gws-vault stays on the HOST as systemd (real sockets /run/gws-vault/token/vault.sock
+# mounted read into hermes + hermes-apps — do NOT containerize it.
+#
+# nginx (host) publishes the public sites; certs from playground migrate as-is.
+
+services:
+  # ────────────────────────────────────────────────────────────────────────
+  # 1. Hermes agent — bot 1 only (bots 2/3 stay on playground)
+  # ────────────────────────────────────────────────────────────────────────
+  hermes:
+    image: hermes-hermes:latest
+    container_name: hermes-hermes-1
+    # Hermes knows no model provider: every model call goes through the AI
+    # Model Gateway (ai-gateway:8321). So it does NOT get .env.rotator-keys
+    # (the gateway's pools + provider keys) -- only .env.hermes, the
+    # allow-listed projection keys-admin regenerates on every write (gateway
+    # key + non-model tool keys; see HERMES_ENV_ALLOW in admin-app key_admin.py).
+    env_file:
+      - /opt/hermes/.env.hermes
+    restart: always
+    # API/agent turns get up to 180s to drain before Docker's SIGKILL
+    # (gateway default agent.restart_drain_timeout = 180).  10s (the Docker
+    # default) used to truncate in-flight Open WebUI streams on every deploy.
+    stop_grace_period: 210s
+    command: ["sh", "-c", "command -v ffmpeg >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg; }; python3 /opt/ai-gateway/failover_proxy.py & exec hermes gateway run -v"]
+    ports:
+      - "127.0.0.1:8642:8642"
+    environment:
+      # DRA WhatsApp bridge (playground box). Read/draft/send over authenticated HTTPS;
+      # Hermes gets no database URL, no Baileys auth state and no media filesystem access.
+      WA_BASE_URL: ${WA_BASE_URL}
+      WA_SERVICE_TOKEN: ${WA_SERVICE_TOKEN}
+      DRA_CONTENT_API_URL: http://content-api:8650
+      DRA_CONTENT_SERVICE_TOKEN: ${DRA_CONTENT_SERVICE_TOKEN}
+      DRA_CONTENT_INTERNAL_DOMAINS: ${DRA_CONTENT_INTERNAL_DOMAINS}
+      # Bhoomi survey maps plugin (hermes_bhoomi) -> bhoomi-maps service
+      BHOOMI_API_URL: http://bhoomi-maps:8790
+      BHOOMI_API_KEY: ${BHOOMI_HERMES_KEY}
+      HERMES_HOME: /data/hermes
+      # Disabled 2026-10-31: trigram FTS5 index only helps CJK/Thai search
+      # (no Latin/Indic-script usage here ever needs it) and was ~45 percent
+      # of state.db size. See hermes_state.py guard on this var.
+      HERMES_DISABLE_FTS_TRIGRAM: "1"
+      PYTHONUNBUFFERED: "1"
+      NO_COLOR: "1"
+      HERMES_STREAM_STALE_TIMEOUT: "600"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TELEGRAM_ALLOWED_USERS: ${TELEGRAM_ALLOWED_USERS}
+      HERMES_N8N_TOKEN: ${HERMES_N8N_TOKEN}
+      BROWSERBASE_API_KEY: ${BROWSERBASE_API_KEY}
+      BROWSERBASE_PROJECT_ID: ${BROWSERBASE_PROJECT_ID}
+      # GBRAIN_DATABASE_URL removed: pointed all users at one shared Postgres, bypassing per-user PGLite
+      # Local failover shim (127.0.0.1:8765) for clients without native
+      # failover (GBrain, speech wrappers): primary gateway, then fallback.
+      AI_GATEWAY_URL: http://ai-gateway:8321
+      # Non-Hermes failover disabled 2026-11-03: only Hermes keeps a direct OpenRouter fallback.
+      AI_GATEWAY_FALLBACK_URL: ""
+      GITHUB_TOKEN: ${GITHUB_TOKEN}
+      GITHUB_REPO: ${GITHUB_REPO}
+      HERMES_FORCE_SKILL_SYNC: ${HERMES_FORCE_SKILL_SYNC}
+      HERMES_OAUTH_CLIENT_ID: ${HERMES_OAUTH_CLIENT_ID}
+      HERMES_OAUTH_CLIENT_SECRET: ${HERMES_OAUTH_CLIENT_SECRET}
+      API_SERVER_ENABLED: "true"
+      API_SERVER_HOST: "0.0.0.0"
+      API_SERVER_PORT: "8642"
+      API_SERVER_KEY: ${API_SERVER_KEY}
+      BROWSER_USE_API_KEY: ${BROWSER_USE_API_KEY}
+      SMART_BROWSER_URL: http://browser-egress:9181/run
+      AGENT_BROWSER_PROXY: socks5://hermes-utilities:1000
+      AGENT_BROWSER_PROXY_BYPASS: localhost,127.0.0.1
+      TAVILY_API_KEY: ${TAVILY_API_KEY}
+      TAVILY_API_KEY_2: ${TAVILY_API_KEY_2}
+      TAVILY_API_KEY_3: ${TAVILY_API_KEY_3}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY}
+      FIRECRAWL_API_KEY_2: ${FIRECRAWL_API_KEY_2}
+      FIRECRAWL_API_KEY_3: ${FIRECRAWL_API_KEY_3}
+      APIFY_API_KEY: ${APIFY_API_KEY}
+      APIFY_API_KEY_2: ${APIFY_API_KEY_2}
+      APIFY_API_KEY_3: ${APIFY_API_KEY_3}
+      GWS_VAULT_SECRET: ${GWS_VAULT_SECRET}
+      GWS_VAULT_SOCKET: /run/gws-vault/vault.sock
+      # DWD: the admin identity that owns the vault's "google-dwd" service-account
+      # key, and the domains whose accounts DWD may target directly (incl. non-vault
+      # ex-employee accounts). MUST match /etc/gws-vault.env on the host.
+      GWS_VAULT_SYSTEM_ADMIN: ${GWS_VAULT_SYSTEM_ADMIN:-ndr@draas.com}
+      GWS_VAULT_DWD_DOMAINS: ${GWS_VAULT_DWD_DOMAINS:-draas.com}
+    volumes:
+      - ./hermes-data:/data/hermes
+      # Deploy-guard probe (used by bin/safe-deploy.sh on the host).
+      - ./bin/hermes-active-turns.py:/opt/hermes/bin/hermes-active-turns.py:ro
+      - ./hermes-agent/tools:/opt/hermes/tools
+      - ./hermes-agent/skills:/opt/hermes/skills
+      - ./hermes-agent/gateway/authz_mixin.py:/opt/hermes/gateway/authz_mixin.py
+      - /opt/hermes/hermes-agent/gateway/run.py:/opt/hermes/gateway/run.py:ro
+      # Pilot: subagent-polling fix (Jun 2026) — bind-mounts survive recreations.
+      - ./hermes-agent/hermes_state.py:/opt/hermes/hermes_state.py:ro
+      - ./hermes-agent/gateway/platforms/api_server.py:/opt/hermes/gateway/platforms/api_server.py:ro
+      - ./hermes-agent/gateway/platforms/identity_resolver.py:/opt/hermes/gateway/platforms/identity_resolver.py:ro
+      - ./hermes-agent/gateway/platforms/base.py:/opt/hermes/gateway/platforms/base.py:ro
+      - ./hermes-agent/gateway/platforms/telegram.py:/opt/hermes/gateway/platforms/telegram.py:ro
+      - ./hermes-agent/gateway/session.py:/opt/hermes/gateway/session.py:ro
+      # send_oauth_url pilot (Jul 2026)
+      - ./hermes-agent/toolsets.py:/opt/hermes/toolsets.py:ro
+      # Cron Admin build (2026-11-03): A1 metadata + A4 script-folder
+      # lifecycle + B1 owner-based delivery -- neither file was
+      # individually mounted before (only baked into the image).
+      - ./hermes-agent/cron/jobs.py:/opt/hermes/cron/jobs.py:ro
+      - ./hermes-agent/cron/scheduler.py:/opt/hermes/cron/scheduler.py:ro
+      # Image generation via the AI Model Gateway (provider-agnostic backend).
+      - ./hermes-agent/plugins/image_gen/ai_gateway:/opt/hermes/plugins/image_gen/ai_gateway:ro
+      # AI Model Gateway failover shim + speech CLI client.
+      - ./ai-gateway-fallback/failover_proxy.py:/opt/ai-gateway/failover_proxy.py:ro
+      - ./ai-gateway-fallback/gateway_client.py:/opt/ai-gateway/gateway_client.py:ro
+      # GWS DWD / RPC-only tool filtering (Sep 2026)
+      - ./hermes-agent/model_tools.py:/opt/hermes/model_tools.py:ro
+      # Toolset-drift guard (Sep 2026): one undeclared tool must not disable
+      # a whole toolset. Pairs with toolsets.py + model_tools.py above.
+      - ./hermes-agent/hermes_cli/tools_config.py:/opt/hermes/hermes_cli/tools_config.py:ro
+      # Stream-drop fix (Sep 2026): run_agent + streaming assembler
+      - ./hermes-agent/run_agent.py:/opt/hermes/run_agent.py:ro
+      - ./hermes-agent/agent/chat_completion_helpers.py:/opt/hermes/agent/chat_completion_helpers.py:ro
+      - ./hermes-agent/agent/conversation_loop.py:/opt/hermes/agent/conversation_loop.py:ro
+      # Usage-metering identity headers (Nov 2026).
+      - ./hermes-agent/agent/agent_init.py:/opt/hermes/agent/agent_init.py:ro
+      - ./hermes-agent/agent/user_identity.py:/opt/hermes/agent/user_identity.py:ro
+      - ./hermes-agent/agent/auxiliary_client.py:/opt/hermes/agent/auxiliary_client.py:ro
+      # Only the OAuth token socket. The encrypted password socket lives in a
+      # SEPARATE host directory (/run/gws-vault/pw) and is deliberately NOT
+      # visible to the Hermes agent container.
+      #
+      # NEVER mount the .sock file. gws-vault unlinks and rebinds its sockets
+      # on every start, so a single-FILE bind mount pins the DEAD inode: the
+      # container gets ECONNREFUSED forever, tools/_user_registry.py swallows
+      # it, identity_resolver.py logs "not found in registry", and every
+      # session on Telegram, chat.ahfl.in and jobs.ahfl.in silently runs
+      # anonymous with no Drive/Sheets/Gmail access. Outages 2026-11-26
+      # (06:54-09:46 UTC) and 2026-12-02 (06:35-08:15 UTC, triggered by
+      # unattended-upgrades bouncing the vault).
+      #
+      # So: mount the host token DIRECTORY onto /run/gws-vault. The socket
+      # lands on the unchanged container path /run/gws-vault/vault.sock (what
+      # every skill doc and script already uses) and path resolution happens
+      # per connect, so a vault restart is transparent -- no remount, no
+      # container restart. See Infrastructure_Scripts/hetzner/gws-vault/.
+      - /run/gws-vault/token:/run/gws-vault
+      # Persistent agent-browser cache (Chrome + sessions survive container recreates).
+      - /opt/hermes/agent-browser-cache:/root/.agent-browser
+      - ./chat-data/uploads:/mnt/uploads:ro
+    depends_on:
+      - browser-egress
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        tag: "hermes"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 2. Apps — admin-app + voice + free-whisper + open-webui + oauth2-proxy-chat
+  # ────────────────────────────────────────────────────────────────────────
+  hermes-apps:
+    image: hermes-apps:latest
+    container_name: hermes-apps-1
+    env_file:
+      - /opt/hermes/.env.rotator-keys
+    restart: always
+    # Same drain window as hermes: an Open WebUI restart mid-turn truncates
+    # the browser stream even though Hermes keeps working.
+    stop_grace_period: 210s
+    ports:
+      - "127.0.0.1:8081:8000"   # admin-app
+      - "127.0.0.1:3000:3000"   # voice
+      - "127.0.0.1:4181:4180"   # oauth2-proxy-chat (open-webui reached internally :8080)
+    environment:
+      # voice
+      BASE_URL: https://voice.ahfl.in
+      AUDIO_STT_ENGINE: ${AUDIO_STT_ENGINE}
+      AUDIO_STT_OPENAI_API_BASE_URL: ${AUDIO_STT_OPENAI_API_BASE_URL}
+      AUDIO_STT_OPENAI_API_KEY: ${AUDIO_STT_OPENAI_API_KEY}
+
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      SESSION_SECRET: ${SESSION_SECRET}
+      ASSEMBLYAI_API_KEY: ${ASSEMBLYAI_API_KEY}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      OPENROUTER_GEMINI_MODEL: ${OPENROUTER_GEMINI_MODEL}
+      CLEANTEXT_WEBHOOK_URL: ${CLEANTEXT_WEBHOOK_URL}
+      WHATSAPP_WEBHOOK_URL: ${WHATSAPP_WEBHOOK_URL}
+      GWS_VAULT_SOCKET: /run/gws-vault/vault.sock
+      GWS_VAULT_SECRET: ${GWS_VAULT_SECRET}
+      # Encrypted password store admin secret (admin.ahfl.in users page).
+      GWS_VAULT_PASSWORD_ADMIN_SECRET: ${GWS_VAULT_PASSWORD_ADMIN_SECRET}
+      GWS_VAULT_PASSWORD_SOCKET: /run/gws-vault/passwords.sock
+      # open-webui
+      WEBUI_SECRET_KEY: ${CHAT_WEBUI_SECRET}
+      # Forward the SSO user's email/name to Hermes /v1/runs so API-server
+      # sessions are attributed to a vault user instead of "unknown".
+      ENABLE_FORWARD_USER_INFO_HEADERS: "true"
+      WEBUI_NAME: "Hermes"
+      OPENAI_API_KEY: ${API_SERVER_KEY}
+      # Dedicated Hermes API-server key for the open-webui process.  Its
+      # OPENAI_API_KEY is rewritten to the llm-gateway key by supervisord,
+      # so the durable-run reconcile in patches/open-webui/chats.py needs
+      # this un-shadowed copy.  supervisord does not list this name in its
+      # [program:open-webui] environment=, so it inherits cleanly.
+      HERMES_API_SERVER_KEY: ${API_SERVER_KEY}
+      # oauth2-proxy-chat
+      OAUTH2_PROXY_CLIENT_ID: ${OAUTH2_PROXY_CLIENT_ID}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OAUTH2_PROXY_CLIENT_SECRET}
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET}
+      # admin-app
+      ADMIN_EMAILS: ${ADMIN_EMAILS}
+      GOOGLE_REDIRECT_URI: https://admin.ahfl.in/auth/callback
+      # System admin identity that owns the vault's "google-dwd" key — MUST
+      # match the vault daemon's GWS_VAULT_SYSTEM_ADMIN (see /etc/gws-vault.env).
+      GWS_VAULT_SYSTEM_ADMIN: ${GWS_VAULT_SYSTEM_ADMIN:-ndr@draas.com}
+      # Signs llm-gateway device-code JWTs (see admin-app/app/device_auth.py).
+      LLM_GATEWAY_JWT_SECRET: ${LLM_GATEWAY_JWT_SECRET}
+      # Admin usage page reads the gateway's internal /v1/usage/* API.
+      LLM_GATEWAY_USAGE_URL: http://llm-gateway:8321
+      LLM_USAGE_API_TOKEN: ${LLM_USAGE_API_TOKEN}
+      # tunnel dashboard proxy (admin-app -> hermes-utilities router API)
+      HERMES_API_TOKEN: ${HERMES_API_TOKEN}
+      HERMES_TUNNEL_API_URL: http://hermes-utilities:8742
+      QUOTA_INTERNAL_URL: ${QUOTA_INTERNAL_URL}
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY}
+      OPENCODE_GO_KEY_3: ${OPENCODE_GO_KEY_3}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY}
+      XAI_OAUTH_TOKEN: ${XAI_OAUTH_TOKEN}
+      QUOTA_API_TOKEN: ${QUOTA_API_TOKEN}
+      APPSTORE_URL: ${APPSTORE_URL}
+      APPSTORE_ADMIN_TOKEN: ${APPSTORE_ADMIN_TOKEN}
+    volumes:
+      - ./chat-data:/app/backend/data
+      - ./voice-data:/data
+      - ./secrets/chat-emails.txt:/etc/oauth2-proxy/emails.txt:ro
+      - ./secrets:/secrets
+      - ./oauth2-proxy-jobs:/opt/hermes/oauth2-proxy-jobs
+      # Parent directory: this container needs BOTH sockets, and reaches them
+      # through the legacy compat symlinks the vault unit recreates on start
+      # (vault.sock -> token/vault.sock, passwords.sock -> pw/passwords.sock).
+      # Directory mount, so a vault restart is transparent. Never the .sock.
+      - /run/gws-vault:/run/gws-vault
+      - ./admin-app:/opt/admin-app:ro
+      - ./voice-app/server.js:/opt/voice-app/server.js:ro
+      - ./voice-app/views:/opt/voice-app/views:ro
+      - ./voice-app/public:/opt/voice-app/public:ro
+      - ./free-whisper-svc:/opt/free-whisper-svc:ro
+      - ./build-apps/supervisord.conf:/etc/supervisord.conf:ro
+      - ./patches/open-webui/files.py:/app/backend/open_webui/routers/files.py:ro
+      - ./patches/open-webui/middleware.py:/app/backend/open_webui/utils/middleware.py:ro
+      - ./patches/open-webui/chats.py:/app/backend/open_webui/routers/chats.py:ro
+      # Chat UI extension: always-visible transcript scrollbar + jump bar
+      # (top / previous / next user message / bottom). Mounted over the build
+      # copies; Open WebUI copies build/static into its static dir at startup,
+      # so edits need an open-webui process restart to go live.
+      - ./patches/open-webui/static/loader.js:/app/build/static/loader.js:ro
+      - ./patches/open-webui/static/custom.css:/app/build/static/custom.css:ro
+      # Key-management admin page (added 2026-09-03): restart sibling
+      # containers via Docker socket. Deliberately NOT mounting .env
+      # here — key writes go through a disposable one-off container
+      # (docker run -v /opt/hermes:...) that touches only the single
+      # named line, so hermes-apps itself never holds an open handle
+      # to the full secrets file.
+      - /opt/hermes/docker-compose.yml:/opt/hermes/docker-compose.yml:ro
+      - /opt/hermes/docker-compose.prod.yml:/opt/hermes/docker-compose.prod.yml:ro
+      - /opt/hermes/docker-compose.override.yml:/opt/hermes/docker-compose.override.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro
+    depends_on:
+      - hermes
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        tag: "hermes-apps"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 3. Automation — n8n + worker (single image, two processes, queue mode)
+  # ────────────────────────────────────────────────────────────────────────
+  hermes-automation:
+    image: hermes-automation:latest
+    container_name: hermes-automation-1
+    env_file:
+      - /opt/hermes/.env.rotator-keys
+    restart: always
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: n8n
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      QUEUE_BULL_REDIS_HOST: redis
+      QUEUE_BULL_REDIS_PORT: 6379
+      QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      QUEUE_BULL_REDIS_USERNAME: default
+      EXECUTIONS_MODE: queue
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      N8N_EDITOR_BASE_URL: https://transcribe.ahfl.in
+      WEBHOOK_URL: https://transcribe.ahfl.in
+      HERMES_WEBHOOK_TOKEN: ${HERMES_WEBHOOK_TOKEN}
+      HERMES_N8N_TOKEN: ${HERMES_N8N_TOKEN}
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY}
+      OPENCODE_GO_KEY_3: ${OPENCODE_GO_KEY_3}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY}
+      NODE_FUNCTION_ALLOW_BUILTIN: "*"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      N8N_LISTEN_ADDRESS: "::"
+    volumes:
+      - ./n8n-data:/home/node/.n8n
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        tag: "hermes-automation"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 4. Browser egress — smart-browser, memory-capped, SOCKS -> utilities:1000
+  # ────────────────────────────────────────────────────────────────────────
+  browser-egress:
+    image: hermes-smart-browser:latest
+    container_name: browser-egress-1
+    env_file:
+      - /opt/hermes/.env.rotator-keys
+    restart: always
+    environment:
+      MINIMAX_API_KEY: ${MINIMAX_API_KEY}
+      SMART_BROWSER_SOCKS5: socks5://hermes-utilities:1000
+      # Encrypted password store: read-only secret + dedicated socket.
+      # The LLM never sees the plaintext; this sidecar fills the form.
+      GWS_VAULT_PASSWORD_READ_SECRET: ${GWS_VAULT_PASSWORD_READ_SECRET}
+      GWS_VAULT_PASSWORD_SOCKET: /run/gws-vault/passwords.sock
+      OPENCODE_GO_API_KEY: ${OPENCODE_GO_API_KEY}
+      OPENCODE_GO_KEY_3: ${OPENCODE_GO_KEY_3}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      SMART_BROWSER_LLM_BASE_URL: http://llm-gateway:8321/v1
+      SMART_BROWSER_LLM_MODEL: deepseek-v4-flash
+    volumes:
+      - ./smart-browser/smart_browser_server.py:/app/smart_browser_server.py:ro
+      # Password socket only, never the token socket. DIRECTORY mount (see the
+      # hermes service for why): the socket lands on the unchanged container
+      # path /run/gws-vault/passwords.sock.
+      - /run/gws-vault/pw:/run/gws-vault
+    mem_limit: 2g
+    pids_limit: 256
+    depends_on:
+      - hermes-utilities
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        tag: "browser-egress"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 5. LLM gateway — single OpenAI-compatible LLM entry point with key
+  #    rotation + fallback. All products (n8n, smart-browser, OpenWebUI)
+  #    point here so one quota cap never takes the whole stack down.
+  # ────────────────────────────────────────────────────────────────────────
+  llm-gateway:
+    # Stdlib Python + edge-tts (keyless Edge voices for the free TTS bucket).
+    # Shared with ai-gateway-fallback; server.py is bind-mounted below.
+    image: ai-gateway-runtime:latest
+    build:
+      context: ./ai-gateway-fallback
+    container_name: llm-gateway-1
+    restart: always
+    env_file:
+      - /opt/hermes/.env.rotator-keys
+    environment:
+      LLM_GATEWAY_PORT: "8321"
+      OPENCODE_BASE: https://opencode.ai/zen/go/v1
+      OPENROUTER_BASE: https://openrouter.ai/api/v1
+      MISTRAL_BASE: https://api.mistral.ai/v1
+      # Verifies device-code JWTs issued by admin-app (device_auth.py) for
+      # remote clients (opencode plugin etc) reaching this gateway over
+      # https://llm.ahfl.in -- same secret admin-app signs with, above.
+      LLM_GATEWAY_JWT_SECRET: ${LLM_GATEWAY_JWT_SECRET}
+      # Rotation pools (LLM_*_POOL) arrive via env_file: /opt/hermes/.env.rotator-keys
+      # (written by admin.ahfl.in/keys-admin). Do NOT list them under environment:
+      # docker-compose would interpolate ${VAR} from /opt/hermes/.env (where they
+      # are absent -> empty) and override the env_file values, wiping the pools.
+      # Usage metering (Phase 1): see llm-gateway/usage.py.
+      LLM_USAGE_ENABLED: "1"
+      LLM_USAGE_DB: /data/usage.db
+      LLM_USAGE_SPOOL: /data/usage-spool.jsonl
+      LLM_USAGE_API_TOKEN: ${LLM_USAGE_API_TOKEN}
+      LLM_USAGE_RAW_RETENTION_DAYS: "7"
+      LLM_USAGE_CAPTURE_RAW: "1"
+      LLM_USAGE_INCLUDE_STREAM_USAGE: "1"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      LLM_GATEWAY_ALERT_UNKNOWN_IDENTITY: "1"
+      LLM_GATEWAY_ALERT_CHAT_ID: ${LLM_GATEWAY_ALERT_CHAT_ID:-}
+    ports:
+      # Bound to loopback only -- nginx (on the host) proxies
+      # https://llm.ahfl.in here; nothing else reaches it directly.
+      - "127.0.0.1:8321:8321"
+    volumes:
+      - ./llm-gateway/server.py:/opt/llm-gateway/server.py:ro
+      - ./llm-gateway/usage.py:/opt/llm-gateway/usage.py:ro
+      - llm-gateway-usage:/data
+    command: ["python3", "/opt/llm-gateway/server.py"]
+    # "AI Model Gateway": every modality (text, multimodal, image, speech ...)
+    # behind one endpoint. Clients should address it as ai-gateway; the
+    # llm-gateway service/host name stays for existing clients.
+    networks:
+      default:
+        aliases:
+          - ai-gateway
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+        tag: "llm-gateway"
+
+  # AI Model Gateway FALLBACK: used by clients only when the primary gateway is
+  # unreachable or answers 502/503/504. Separate, minimal code with one fixed
+  # provider per modality (OpenRouter chat/vision/image/embeddings, AssemblyAI
+  # STT, Edge TTS) -- see ai-gateway-fallback/server.py. Internal only.
+  ai-gateway-fallback:
+    image: ai-gateway-runtime:latest
+    build:
+      context: ./ai-gateway-fallback
+    container_name: ai-gateway-fallback-1
+    profiles: ["legacy-fallback"]
+    restart: "no"
+    # OPENROUTER_API_KEY / ASSEMBLYAI_API_KEY* / LLM_GATEWAY_API_KEY, managed
+    # at admin.ahfl.in/keys-admin.
+    env_file:
+      - /opt/hermes/.env.rotator-keys
+    environment:
+      FALLBACK_PORT: "8330"
+      FALLBACK_CHAT_MODEL: deepseek/deepseek-v4-flash
+      FALLBACK_VISION_MODEL: google/gemini-2.5-flash
+      FALLBACK_IMAGE_MODEL: google/gemini-3.1-flash-lite-image
+      FALLBACK_EMBED_MODEL: openai/text-embedding-3-small
+      FALLBACK_TTS_VOICE: en-US-AriaNeural
+    volumes:
+      - ./ai-gateway-fallback/server.py:/opt/app/server.py:ro
+    command: ["python3", "/opt/app/server.py"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+        tag: "ai-gateway-fallback"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 6. Utilities — tunnel router (SOCKS:1000, relay:8443, API:8742) + gws-service
+  # ────────────────────────────────────────────────────────────────────────
+  hermes-utilities:
+    image: hermes-utilities:latest
+    container_name: hermes-utilities-1
+    restart: always
+    ports:
+      - "8443:8443"              # relay bind — residential nodes dial this (public)
+      - "8742:8742"              # router admin API + node registration (public, token-protected)
+      - "127.0.0.1:1000:1000"    # SOCKS5 front door (local only)
+      - "127.0.0.1:8080:8080"    # gws-service
+    environment:
+      HERMES_API_TOKEN: ${HERMES_API_TOKEN}
+      GWS_VAULT_SECRET: ${GWS_VAULT_SECRET}
+      VAULT_SECRET: ${GWS_VAULT_SECRET}
+      GWS_SERVICE_REDIRECT_BASE: https://transcribe.ahfl.in
+    volumes:
+      - ./hermes-residential-tunnels/data:/data
+      - /usr/local/bin/gws:/usr/local/bin/gws:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        tag: "hermes-utilities"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # bhoomi-maps — Karnataka survey/hissa boundaries API + KML (bhoomi.ahfl.in)
+  # Source: hermes-apps-stack/server/deploy/bhoomi-maps. Bhoomi blocks Hetzner
+  # IPs, so it egresses via the tunnel router (rdservices.karnataka.gov.in is
+  # on the residential list).
+  # ────────────────────────────────────────────────────────────────────────
+  bhoomi-maps:
+    image: bhoomi-maps:latest
+    build:
+      context: ./bhoomi-maps
+    container_name: bhoomi-maps-1
+    restart: always
+    depends_on:
+      - hermes-utilities
+    ports:
+      - "127.0.0.1:8790:8790"
+    environment:
+      BHOOMI_API_KEYS: ${BHOOMI_API_KEYS}
+      BHOOMI_PUBLIC_BASE_URL: https://bhoomi.ahfl.in
+      BHOOMI_PROXY: ${BHOOMI_PROXY}
+    volumes:
+      - /opt/hermes/bhoomi-data:/data
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+        tag: "bhoomi-maps"
+
+  # ────────────────────────────────────────────────────────────────────────
+  # 6. Data stores
+  # ────────────────────────────────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: hermes-postgres-1
+    restart: always
+    environment:
+      POSTGRES_DB: n8n
+      POSTGRES_USER: n8n
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U n8n"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: hermes-redis-1
+    restart: always
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
+    volumes:
+      - ./redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  content-api:
+    build:
+      context: ./dra-content
+      dockerfile: Dockerfile
+    image: dra-content-api:latest
+    container_name: dra-content-api
+    restart: always
+    environment:
+      DRA_CONTENT_DB_DSN: postgresql://dra_app:${DRA_CONTENT_DB_PASSWORD}@postgres:5432/dra_content
+      DRA_CONTENT_SERVICE_TOKEN: ${DRA_CONTENT_SERVICE_TOKEN}
+      DRA_CONTENT_STORAGE_ROOT: /srv/dra-content/artifacts
+      DRA_CONTENT_BASE_URL: https://content.ahfl.in
+      DRA_CONTENT_VIEW_BASE_URL: https://view.content.ahfl.in
+      DRA_CONTENT_LOG_LEVEL: INFO
+      DRA_CONTENT_VIEW_TOKEN_SECRET: ${DRA_CONTENT_VIEW_TOKEN_SECRET}
+      DRA_CONTENT_SESSION_SECRET: ${DRA_CONTENT_SESSION_SECRET}
+      DRA_CONTENT_ADMIN_EMAILS: ${DRA_CONTENT_ADMIN_EMAILS}
+      DRA_CONTENT_INTERNAL_DOMAINS: ${DRA_CONTENT_INTERNAL_DOMAINS}
+      GOOGLE_CONTENT_CLIENT_ID: ${GOOGLE_CONTENT_CLIENT_ID}
+      GOOGLE_CONTENT_CLIENT_SECRET: ${GOOGLE_CONTENT_CLIENT_SECRET}
+      GOOGLE_CONTENT_REDIRECT_URI: ${GOOGLE_CONTENT_REDIRECT_URI}
+    volumes:
+      - /srv/dra-content:/srv/dra-content
+    ports:
+      - "127.0.0.1:8650:8650"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8650/health',timeout=3).status==200 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  content-view:
+    build:
+      context: ./dra-content
+      dockerfile: Dockerfile
+    image: dra-content-api:latest
+    container_name: dra-content-view
+    restart: always
+    command: ["uvicorn","viewapp.main:app","--host","0.0.0.0","--port","8651","--proxy-headers","--forwarded-allow-ips","*","--no-server-header"]
+    environment:
+      # Deliberately minimal. No database DSN, no session key, no OAuth
+      # secret, no service token. This process can only verify a view token
+      # and read files.
+      DRA_CONTENT_VIEW_TOKEN_SECRET: ${DRA_CONTENT_VIEW_TOKEN_SECRET}
+      DRA_CONTENT_STORAGE_ROOT: /srv/dra-content/artifacts
+      DRA_CONTENT_BASE_URL: https://content.ahfl.in
+      DRA_CONTENT_LOG_LEVEL: INFO
+    volumes:
+      - /srv/dra-content:/srv/dra-content:ro
+    networks:
+      # Deliberately NOT on hermes_default. The renderer has no business
+      # being able to open a socket to postgres, redis or any other service,
+      # credentials or not. nginx reaches it through the published loopback
+      # port, which does not require shared network membership.
+      - content_view_isolated
+    ports:
+      - "127.0.0.1:8651:8651"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8651/health',timeout=3).status==200 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  jobs-board:
+    image: hermes-hermes:latest
+    container_name: hermes-jobs-board-1
+    restart: always
+    command: ["python3", "/data/hermes/plugins/hermes_jobs/board_server.py"]
+    working_dir: /data/hermes/plugins/hermes_jobs
+    ports:
+      - "127.0.0.1:8900:8900"
+    volumes:
+      - /opt/hermes/hermes-data:/data/hermes
+      # Read-only gws-vault socket: resolve signed-in email aliases and check
+      # the strict vault role for admin-only All jobs access.
+      # DIRECTORY mount, never the .sock file (see the hermes service): the
+      # vault unlinks+rebinds on every start, and a single-FILE bind mount
+      # pins the dead inode. Container path stays /run/gws-vault/vault.sock.
+      - /run/gws-vault/token:/run/gws-vault:ro
+      # This image's s6 scaffolding starts regardless of `command` and
+      # tries to run a "gateway-default" log service at
+      # $HERMES_HOME/logs/gateways/default -- with HERMES_HOME shared
+      # above, that collided with hermes-hermes-1's OWN gateway-default
+      # log service writing to the SAME bind-mounted host path (two
+      # containers' s6-log fighting over one lock file: "unable to lock
+      # ... Resource busy", spamming both containers' logs). This board
+      # service is not the real gateway and has nothing worth keeping in
+      # that log stream, so it gets its own private, non-shared directory
+      # instead of silently stepping on hermes-hermes-1's real app logs
+      # (gateway.log/errors.log/agent.log also live under the same
+      # shared /data/hermes/logs, so this was two containers' app-level
+      # logging interleaved into one file, not just a lock collision).
+      - /opt/hermes/hermes-jobs-board-logs:/data/hermes/logs
+      - /opt/hermes/jobs-board/99-disable-gateway.sh:/etc/cont-init.d/99-disable-gateway:ro
+    environment:
+      BOARD_PORT: "8900"
+      # Pin explicitly -- the hermes-hermes:latest image bakes in
+      # HERMES_HOME=/opt/data by default; the hermes service overrides
+      # it to /data/hermes, this one never did, so it silently
+      # auto-created an empty kanban.db in its own container layer.
+      HERMES_HOME: /data/hermes
+      HERMES_KANBAN_DB: /data/hermes/kanban.db
+      # Alias resolution + strict vault role checks for per-user job visibility.
+      GWS_VAULT_SOCKET: /run/gws-vault/vault.sock
+      # Jobs-page dictation uses the same STT provider chain as
+      # voice.ahfl.in / chat.ahfl.in, but through the AI Model Gateway
+      # (llm-gateway) so it shares the central Groq -> AssemblyAI pools.
+      # Fallbacks keep dictation working if that route is down; all three
+      # are OpenAI-compatible multipart endpoints.
+      HERMES_STT_URL: "http://llm-gateway:8321/v1/audio/transcriptions"
+      HERMES_STT_FALLBACK_URLS: "http://hermes-apps:3000/v1/audio/transcriptions,http://hermes-apps:8100/v1/audio/transcriptions"
+      # Dictation redraft + sheet/AI noun correction (same n8n webhook
+      # voice.ahfl.in's email-reformat button and the WhatsApp voice
+      # workflows use). Optional -- unset/unreachable falls back to the
+      # raw transcript, never blocks dictation.
+      CLEANTEXT_WEBHOOK_URL: ${CLEANTEXT_WEBHOOK_URL}
+      # Deliberately NOT API_SERVER_KEY / HERMES_API_BASE -- this service
+      # only reads/writes kanban.db. Job rows it inserts are claimed and run
+      # by the gateway's existing hermes-jobs runner loop (same path as
+      # Telegram /job), so no direct /v1/runs call is needed here.
+
+  jobs-oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.6.0
+    container_name: hermes-jobs-oauth2-proxy-1
+    restart: always
+    depends_on:
+      - jobs-board
+    ports:
+      - "127.0.0.1:4182:4180"
+    volumes:
+      - /opt/hermes/oauth2-proxy-jobs/emails.txt:/etc/oauth2-proxy/emails.txt:ro
+    environment:
+      # Reuses the SAME Google OAuth client as chat.ahfl.in (NDR adding
+      # https://jobs.ahfl.in/oauth2/callback as an additional authorized
+      # redirect URI on that client in Google Cloud Console -- a client
+      # supports multiple redirect URIs, no new OAuth app needed).
+      OAUTH2_PROXY_CLIENT_ID: ${OAUTH2_PROXY_CLIENT_ID}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OAUTH2_PROXY_CLIENT_SECRET}
+      # Fresh secret, NOT shared with chat's -- separate app, separate
+      # session material. Generate with: openssl rand -base64 32 | cut -c1-32
+      OAUTH2_PROXY_COOKIE_SECRET: ${JOBS_OAUTH2_PROXY_COOKIE_SECRET}
+    # client-id / client-secret / cookie-secret are deliberately NOT passed
+    # as entrypoint flags: oauth2-proxy natively reads the OAUTH2_PROXY_*
+    # env vars set above (OAUTH2_PROXY_CLIENT_ID -> --client-id, etc).
+    # Passing them again here would just be a second, redundant (and
+    # earlier, broken-syntax) way of doing the same thing.
+    entrypoint:
+      - /bin/oauth2-proxy
+      - --provider=google
+      - --cookie-secure=true
+      - --cookie-domain=.ahfl.in
+      - --cookie-name=_oauth2_proxy_jobs
+      - --http-address=0.0.0.0:4180
+      - --redirect-url=https://jobs.ahfl.in/oauth2/callback
+      - --authenticated-emails-file=/etc/oauth2-proxy/emails.txt
+      - --email-domain=*
+      - --skip-provider-button=true
+      - --skip-auth-route=^/manifest.json$
+      - --skip-auth-route=^/sw.js$
+      - --skip-auth-route=^/icons/.*$
+      - --reverse-proxy=true
+      - --pass-user-headers=true
+      - --set-xauthrequest=true
+      # 340s: STT worst case (~240s) plus the dictation-cleanup
+      # webhook's own 100s budget, which now runs AFTER a successful
+      # transcription on the same request -- see jobs.ahfl.in nginx
+      # vhost, which matches this value.
+      - --upstream-timeout=340s
+      - --upstream=http://jobs-board:8900/
+
+volumes:
+  llm-gateway-usage:
+
+networks:
+  content_view_isolated:
+    driver: bridge

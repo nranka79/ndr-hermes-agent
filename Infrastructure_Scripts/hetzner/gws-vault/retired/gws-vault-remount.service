@@ -1,0 +1,10 @@
+[Unit]
+Description=Restart containers whose single-file gws-vault socket mount went stale
+After=docker.service gws-vault.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gws-vault-remount.sh
+# docker restart honours each container's stop_grace_period (210s for hermes)
+TimeoutStartSec=15min

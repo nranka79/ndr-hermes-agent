@@ -8,3 +8,12 @@ web/package-lock.json linguist-generated=true
 Dockerfile  text eol=lf
 *.dockerfile text eol=lf
 docker/entrypoint.sh text eol=lf
+
+# Host-side gws-vault files: they get copied straight onto the Hetzner host, so
+# a CRLF working copy produces a systemd unit / python daemon the host will not
+# run. *.sh is already covered above; these extensionless and .service files are
+# not. See Infrastructure_Scripts/hetzner/gws-vault/README.md.
+*.service                                        text eol=lf
+*.env.example                                    text eol=lf
+Infrastructure_Scripts/hetzner/gws-vault/**      text eol=lf
+Infrastructure_Scripts/hetzner/*.yml             text eol=lf
