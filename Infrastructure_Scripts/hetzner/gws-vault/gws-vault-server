@@ -1,0 +1,1582 @@
+#!/usr/bin/env python3
+"""
+Token Vault Server — secure per-user, per-service OAuth token storage + identity daemon.
+
+Run as a dedicated OS user (gws-vault), separate from the Hermes process.
+Hermes cannot directly read the token/identity directory — it must go through this socket.
+
+Token layout: VAULT_TOKEN_DIR/{user_id}/{service}.json
+  e.g. /opt/gws-vault/tokens/<telegram-user-id>/google.json   (Telegram user, numeric ID)
+       /opt/gws-vault/tokens/<telegram-user-id>/kelsa.json
+       /opt/gws-vault/tokens/<alphanumeric-user-id>/google.json  (future: alphanumeric user ID)
+
+  RESERVED SERVICE: "google-dwd" — the Google Workspace service-account
+  JSON key for domain-wide delegation. It lives ONLY under the system
+  admin user (GWS_VAULT_SYSTEM_ADMIN, see below):
+       /opt/gws-vault/tokens/<system-admin-email>/google-dwd.json
+  The key grants DWD to the whole domain, so it must never be readable
+  by non-admin identities. Nothing else may use this service name.
+
+  Each token also has a sidecar metadata file
+  VAULT_TOKEN_DIR/{user_id}/{service}.json.meta
+  containing {"created_at": <ISO-UTC>, "updated_at": <ISO-UTC>} so the
+  admin panel can show when a token was first generated. The token
+  payload itself is never mutated (the .meta file does not match the
+  *.json glob, so it is invisible to service listing). For legacy tokens
+  written before the sidecar existed, created_at is seeded from the
+  token file's mtime on the next set/refresh (best-known approximation,
+  surfaced to clients via the "approx" flag).
+
+Identity layout: IDENTITY_DIR/{user_id}.json
+  e.g. /opt/gws-vault/identities/<user@example.com>.json
+  The canonical user_id is the primary email. All raw channel identifiers
+  (Telegram IDs, secondary emails, draas_user_id slugs) resolve to this.
+
+Identity model:
+  The canonical *user_id* is the primary email (e.g. ``user@example.com``).
+  A person may have many raw identifiers (Telegram numeric IDs, emails,
+  draas_user_id slugs) — the vault maps them all to one canonical user_id
+  via the ``identities`` dict in the identity record.
+
+Protocol: newline-delimited JSON over Unix domain socket.
+
+Token operations:
+
+  get       {"op":"get","user_id":"...","service":"...","session_uid":"..."|"vault_secret":"..."}
+            → {"ok":true,"token_json":"..."}
+            Authorization: session_uid must match user_id (self-read) OR vault_secret
+            (admin read, e.g. for app-level credentials stored under a system user).
+
+  set       {"op":"set","user_id":"...","service":"...","token_json":"...","vault_secret":"..."}
+            → {"ok":true}
+            Authorization: vault_secret must match GWS_VAULT_SECRET env var.
+            Called by the OAuth callback handler after exchanging a code for tokens.
+            Hermes NEVER calls this — only the callback endpoint does.
+
+  has_token {"op":"has_token","user_id":"...","service":"...","session_uid":"..."/"vault_secret":"..."}
+            → {"ok":true,"has_token":true|false}
+            Accepts either session_uid (owner checks own status) or vault_secret.
+
+  get_gws_credentials {"op":"get_gws_credentials","session_uid":"...","target":"..."}
+            → {"ok":true,"mode":"user","user_id":"...","email":"...","token_json":"..."}
+              or {"ok":true,"mode":"dwd","user_id":"...","email":"...","token_json":"..."}
+              or {"ok":true,"mode":"user",...,"needs_auth":true}   (no personal google token)
+            Domain-wide-delegation (DWD) read for admins. Resolves ``target``
+            to a canonical email and returns the Google credentials the caller
+            may use to act AS that user. ``target`` may be:
+              - an email owned by a vault identity (exact match), or
+              - a case-insensitive name substring of a vault identity, or
+              - a bare email in an allowed DWD domain (GWS_VAULT_DWD_DOMAINS,
+                default = the GWS_VAULT_SYSTEM_ADMIN domain) — this lets the
+                admin act on a Workspace account that has NO vault identity
+                (e.g. someone who doesn't use Hermes at all).
+            Resolution order:
+              1. has a vault identity + was matched → that record (canonical
+                 user_id, system-domain email preferred among the person's
+                 emails);
+              2. else, target is an email in an allowed DWD domain → act on
+                 that account directly (user_id = the email);
+              3. else → {"ok": false, "not_found": true}.
+            The resulting email is used as the subject for impersonation:
+              - target is the session user themselves → "user" mode: the
+                user's own ``google`` refresh-token payload (subject omitted
+                when building API clients).
+              - any other target → "dwd" mode: the ``google-dwd`` service-account
+                key of GWS_VAULT_SYSTEM_ADMIN (callers impersonate via
+                ``subject=<target email>``).
+            Authorization: FAIL CLOSED — session_uid must resolve to an
+            identity with ``role=="admin"`` or ``permissions.vault_admin``.
+            Non-admins always get "Unauthorized: admin only". Every dwd-mode
+            grant (identity-based OR direct-domain) is logged with peer_uid,
+            requester and target. The SA key never leaves the vault except to
+            an admin caller, and never appears in logs.
+              - target is the session user themselves → "user" mode: the
+                user's own ``google`` refresh-token payload (subject omitted
+                when building API clients).
+              - any other user → "dwd" mode: the ``google-dwd`` service-account
+                key of GWS_VAULT_SYSTEM_ADMIN (callers impersonate via
+                ``subject=<target email>``).
+            Authorization: FAIL CLOSED — session_uid must resolve to an
+            identity with ``role=="admin"`` or ``permissions.vault_admin``.
+            Non-admins always get "Unauthorized: admin only". Every dwd-mode
+            grant is logged with peer_uid, requester and target. The SA key
+            never leaves the vault except to an admin caller, and never appears
+            in logs.
+
+  delete    {"op":"delete","user_id":"...","service":"...","vault_secret":"..."}
+            → {"ok":true,"deleted":true|false}
+            Authorization: vault_secret required.
+
+  list_services {"op":"list_services","user_id":"...","session_uid":"..."}
+            → {"ok":true,"services":["google","kelsa",...],
+               "token_meta":[{"service":"google","created_at":"...","updated_at":"...","approx":false},...]}
+            Authorization: session_uid MUST equal user_id.
+            token_meta carries per-service generation timestamps (ISO-8601
+            UTC). "approx":true means created_at was seeded from the token
+            file's mtime for a pre-sidecar legacy token.
+
+  (All token operations also accept ``telegram_id`` as an alias for ``user_id``.)
+
+Identity operations:
+
+  resolve   {"op":"resolve","identity_type":"...","identity_value":"..."}
+            → {"ok":true,"user_id":"..."} or {"ok":false,"error":"..."}
+            No authorization required (only returns canonical user_id, never secrets).
+
+  add_identity {"op":"add_identity","user_id":"...","identity_type":"...",
+                "identity_value":"...","vault_secret":"...",
+                "name":"...","role":"...","permissions":{...}}
+            → {"ok":true,"identity":{...}}
+            Authorization: vault_secret required (admin-only write).
+            Creates or updates identity record. Rejects if identity_value
+            already belongs to a different user_id.
+
+  remove_identity {"op":"remove_identity","user_id":"...","identity_type":"...",
+                   "identity_value":"...","vault_secret":"..."}
+            → {"ok":true,"identity":{...}}
+            Authorization: vault_secret required (admin-only write).
+            Removes one (identity_type, identity_value) pair from the
+            user's identity record. Deletes the identity_type key if the
+            list becomes empty.
+
+  get_identity {"op":"get_identity","user_id":"...","session_uid":"..."}
+            → {"ok":true,"identity":{...}} or {"ok":false,"error":"..."}
+            Authorization: session_uid MUST equal user_id (self-read only).
+
+Environment variables:
+  GWS_VAULT_TOKEN_DIR    Directory to store tokens (default: /opt/gws-vault/tokens)
+  GWS_VAULT_IDENTITY_DIR Directory to store identity records (default: /opt/gws-vault/identities)
+  GWS_VAULT_SOCKET       Unix socket path (default: /run/gws-vault/token/vault.sock)
+  GWS_VAULT_SECRET       Shared secret for write operations (required)
+  GWS_VAULT_SYSTEM_ADMIN Admin identity email that owns app-level credentials
+                         such as the "google-dwd" DWD service-account key
+                         (default: "ndr@nishantranka.com"). The system domain
+                         (the part after "@") is used to prefer canonical
+                         domain emails when resolving DWD targets.
+  GWS_VAULT_DWD_DOMAINS  Comma-separated list of extra domains whose accounts
+                         DWD may act on, even without a vault identity
+                         (default: the GWS_VAULT_SYSTEM_ADMIN domain).
+                         E.g. "draas.com,ahfl.in" to allow acting on any
+                         account in either domain directly by email.
+
+Setup on Hetzner:
+  useradd -r -s /sbin/nologin gws-vault
+  mkdir -p /opt/gws-vault/tokens /opt/gws-vault/identities /run/gws-vault
+  chown -R gws-vault:gws-vault /opt/gws-vault /run/gws-vault
+  chmod 700 /opt/gws-vault/tokens /opt/gws-vault/identities
+  # /etc/gws-vault.env (mode 600, owned gws-vault)
+  # systemd service: User=gws-vault
+"""
+
+import base64
+import hmac
+import json
+import logging
+import os
+import pathlib
+import re
+import secrets
+import socket
+import struct
+import sys
+import threading
+from datetime import datetime, timezone
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+VAULT_TOKEN_DIR = os.environ.get("GWS_VAULT_TOKEN_DIR", "/opt/gws-vault/tokens")
+VAULT_IDENTITY_DIR = os.environ.get("GWS_VAULT_IDENTITY_DIR", "/opt/gws-vault/identities")
+VAULT_SOCKET_PATH = os.environ.get("GWS_VAULT_SOCKET", "/run/gws-vault/token/vault.sock")
+VAULT_SECRET = os.environ.get("GWS_VAULT_SECRET", "")
+
+# --- Encrypted password store ------------------------------------------------
+# Separate socket + separate secrets from the OAuth token vault. The Hermes
+# agent container mounts only vault.sock and has only GWS_VAULT_SECRET, so it
+# cannot read saved website passwords. The browser-egress sidecar gets the
+# read secret; the admin app gets the admin secret.
+VAULT_PASSWORD_DIR = os.environ.get("GWS_VAULT_PASSWORD_DIR", "/opt/gws-vault/passwords")
+VAULT_PASSWORD_SOCKET_PATH = os.environ.get(
+    "GWS_VAULT_PASSWORD_SOCKET", "/run/gws-vault/pw/passwords.sock"
+)
+VAULT_PASSWORD_KEY = os.environ.get("GWS_VAULT_PASSWORD_KEY", "")
+VAULT_PASSWORD_READ_SECRET = os.environ.get("GWS_VAULT_PASSWORD_READ_SECRET", "")
+VAULT_PASSWORD_ADMIN_SECRET = os.environ.get("GWS_VAULT_PASSWORD_ADMIN_SECRET", "")
+VAULT_AUDIT_DIR = os.environ.get("GWS_VAULT_AUDIT_DIR", "/opt/gws-vault/audit")
+PASSWORD_KEY_VERSION = 1
+# System admin identity — owns app-level credentials such as the
+# domain-wide-delegation (DWD) service-account key stored under service
+# "google-dwd". See module docstring.
+GWS_VAULT_SYSTEM_ADMIN = os.environ.get("GWS_VAULT_SYSTEM_ADMIN", "ndr@nishantranka.com")
+# Reserved service name for the DWD service-account key. Must only ever be
+# stored under GWS_VAULT_SYSTEM_ADMIN and only ever handed out by
+# get_gws_credentials to an admin identity.
+GWS_DWD_SERVICE = "google-dwd"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [token-vault] %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("token-vault")
+
+# Internal user IDs: alphanumeric, dots, hyphens, underscores, @ and +
+# Covers both legacy numeric Telegram IDs (e.g. "1234567890") and future
+# alphanumeric IDs (e.g. "ndr", "user.name", "alice+bot").
+_UID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@+\-]{1,63}$")
+_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{0,49}$")  # service names: lowercase
+
+
+def _valid_uid(uid: str) -> bool:
+    return bool(uid and _UID_RE.match(str(uid)))
+
+
+def _valid_svc(svc: str) -> bool:
+    return bool(svc and _SVC_RE.match(str(svc)))
+
+
+def _extract_user_id(req: dict) -> str:
+    """
+    Extract the internal user ID from a request dict.
+
+    Prefers ``user_id`` (new field). Falls back to ``telegram_id`` (legacy alias)
+    so clients that haven't been updated yet continue to work.
+    """
+    return str(req.get("user_id") or req.get("telegram_id", "")).strip()
+
+
+# ---------------------------------------------------------------------------
+# Encrypted password store helpers
+# ---------------------------------------------------------------------------
+
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+
+
+def _normalize_domain(domain: str) -> str:
+    d = str(domain or "").strip().lower()
+    d = re.sub(r"^[a-z]+://", "", d)
+    d = d.split("/")[0].split(":")[0].strip(".")
+    if not _DOMAIN_RE.match(d):
+        raise ValueError(f"Invalid domain: {domain!r}")
+    return d
+
+
+def _normalize_origin(origin: str) -> str | None:
+    """Normalize to scheme://host (no path, no trailing slash)."""
+    o = str(origin or "").strip().lower().rstrip("/")
+    if not o:
+        return None
+    if "://" not in o:
+        o = "https://" + o
+    scheme, rest = o.split("://", 1)
+    if scheme not in ("https", "http"):
+        raise ValueError(f"Invalid origin: {origin!r}")
+    host = rest.split("/")[0]
+    _normalize_domain(host.split(":")[0])
+    return f"{scheme}://{host}"
+
+
+def _password_user_dir(user_id: str) -> pathlib.Path:
+    if not _valid_uid(user_id):
+        raise ValueError(f"Invalid user_id: {user_id!r}")
+    return pathlib.Path(VAULT_PASSWORD_DIR) / str(user_id)
+
+
+def _password_path(user_id: str, domain: str) -> pathlib.Path:
+    return _password_user_dir(user_id) / f"{_normalize_domain(domain)}.json"
+
+
+def _password_key(user_id: str, domain: str, key_version: int = PASSWORD_KEY_VERSION) -> bytes:
+    if not VAULT_PASSWORD_KEY:
+        raise RuntimeError("GWS_VAULT_PASSWORD_KEY is not set")
+    try:
+        master = base64.b64decode(VAULT_PASSWORD_KEY, validate=True)
+    except Exception as exc:
+        raise RuntimeError("GWS_VAULT_PASSWORD_KEY is not valid base64") from exc
+    if len(master) != 32:
+        raise RuntimeError("GWS_VAULT_PASSWORD_KEY must be 32 bytes (base64)")
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"gws-vault-passwords-v1",
+        info=f"{user_id}|{domain}|v{key_version}".encode(),
+    )
+    return hkdf.derive(master)
+
+
+def _password_aad(rec: dict) -> bytes:
+    return json.dumps(
+        {
+            "user_id": rec["user_id"],
+            "domain": rec["domain"],
+            "username": rec["username"],
+            "version": rec.get("version", 1),
+            "key_version": rec.get("key_version", PASSWORD_KEY_VERSION),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+
+
+def _password_encrypt(user_id: str, domain: str, username: str, password: str,
+                      key_version: int = PASSWORD_KEY_VERSION) -> tuple[str, str]:
+    key = _password_key(user_id, domain, key_version)
+    nonce = os.urandom(12)
+    rec = {"user_id": user_id, "domain": domain, "username": username,
+           "version": 1, "key_version": key_version}
+    ct = AESGCM(key).encrypt(nonce, password.encode("utf-8"), _password_aad(rec))
+    return base64.b64encode(nonce).decode(), base64.b64encode(ct).decode()
+
+
+def _password_decrypt(rec: dict) -> str:
+    key = _password_key(
+        rec["user_id"], rec["domain"], int(rec.get("key_version", PASSWORD_KEY_VERSION))
+    )
+    nonce = base64.b64decode(rec["nonce"])
+    ct = base64.b64decode(rec["ciphertext"])
+    return AESGCM(key).decrypt(nonce, ct, _password_aad(rec)).decode("utf-8")
+
+
+def _audit_password(action: str, user_id: str, domain: str, result: str,
+                    peer_uid: int, request_id: str | None = None) -> None:
+    """Append-only audit trail. Never stores the password/ciphertext."""
+    try:
+        d = pathlib.Path(VAULT_AUDIT_DIR)
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o700)
+        f = d / f"passwords-{datetime.now(timezone.utc).strftime('%Y%m')}.jsonl"
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "action": action,
+            "user_id": user_id,
+            "domain": domain,
+            "result": result,
+            "peer_uid": peer_uid,
+            "request_id": request_id,
+        }
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        f.chmod(0o600)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("password audit write failed: %s", exc)
+
+
+def _check_password_secret(req: dict, expected: str, field: str) -> bool:
+    provided = str(req.get(field, ""))
+    return bool(expected) and bool(provided) and hmac.compare_digest(provided, expected)
+
+
+def _check_password_read(req: dict) -> bool:
+    return (
+        _check_password_secret(req, VAULT_PASSWORD_READ_SECRET, "vault_password_secret")
+        or _check_password_secret(req, VAULT_PASSWORD_ADMIN_SECRET,
+                                  "vault_password_admin_secret")
+    )
+
+
+def _check_password_admin(req: dict) -> bool:
+    return _check_password_secret(req, VAULT_PASSWORD_ADMIN_SECRET,
+                                  "vault_password_admin_secret")
+
+
+def _password_meta(rec: dict) -> dict:
+    return {
+        "domain": rec["domain"],
+        "username": rec.get("username", ""),
+        "label": rec.get("label", ""),
+        "origins": rec.get("origins", []),
+        "created_at": rec.get("created_at"),
+        "updated_at": rec.get("updated_at"),
+        "last_used_at": rec.get("last_used_at"),
+        "use_count": rec.get("use_count", 0),
+    }
+
+
+def _load_password_entry(user_id: str, domain: str) -> dict | None:
+    p = _password_path(user_id, domain)
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _match_password_entry(user_id: str, origin_or_host: str) -> dict | None:
+    raw = str(origin_or_host or "").strip().lower()
+    if not raw:
+        return None
+    target = _normalize_origin(raw) or raw
+    host = re.sub(r"^[a-z]+://", "", target).split("/")[0].split(":")[0].strip(".")
+    try:
+        _normalize_domain(host)
+    except Exception:
+        return None
+    d = _password_user_dir(user_id)
+    if not d.exists():
+        return None
+    entries = []
+    for p in sorted(d.glob("*.json")):
+        try:
+            entries.append(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    for rec in entries:
+        if target in [str(o).lower().rstrip("/") for o in rec.get("origins", [])]:
+            return rec
+    for rec in entries:
+        dom = str(rec.get("domain", ""))
+        if host == dom or host.endswith("." + dom):
+            return rec
+    return None
+
+
+def _token_path(user_id: str, service: str) -> pathlib.Path:
+    if not _valid_uid(user_id):
+        raise ValueError(f"Invalid user_id: {user_id!r}")
+    if not _valid_svc(service):
+        raise ValueError(f"Invalid service name: {service!r} (use lowercase letters/digits/hyphens)")
+    return pathlib.Path(VAULT_TOKEN_DIR) / str(user_id) / f"{service}.json"
+
+
+def _token_meta_path(user_id: str, service: str) -> pathlib.Path:
+    """Sidecar metadata file next to a token: {service}.json.meta.
+
+    Stores {"created_at": ..., "updated_at": ...} so the admin panel can
+    show when a token was first generated. Deliberately a *separate* file
+    rather than fields injected into the token payload -- token JSON is
+    written/read verbatim by clients (google creds, vocab arrays, raw
+    Kelsa payloads) and must not be mutated by the vault. The .meta suffix
+    does not match the *.json glob, so service listing ignores it.
+    """
+    return pathlib.Path(str(_token_path(user_id, service)) + ".meta")
+
+
+def _load_token_meta(user_id: str, service: str) -> dict:
+    try:
+        return json.loads(_token_meta_path(user_id, service).read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _write_token_meta(user_id: str, service: str, meta: dict) -> None:
+    path = _token_meta_path(user_id, service)
+    tmp = path.with_suffix(".meta.tmp")
+    tmp.write_text(json.dumps(meta), encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _identity_path(user_id: str) -> pathlib.Path:
+    if not _valid_uid(user_id):
+        raise ValueError(f"Invalid user_id: {user_id!r}")
+    return pathlib.Path(VAULT_IDENTITY_DIR) / f"{user_id}.json"
+
+
+# ---------------------------------------------------------------------------
+# Token helpers
+# ---------------------------------------------------------------------------
+
+
+def _load_identity(user_id: str) -> dict:
+    """Load identity record for *user_id*, or return empty dict."""
+    try:
+        return json.loads(_identity_path(user_id).read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _scan_identities() -> list[dict]:
+    """Return all identity records from the identity store.
+
+    Scans ``IDENTITY_DIR/*.json``.  Returns an empty list if the directory
+    doesn't exist or is empty.
+    """
+    d = pathlib.Path(VAULT_IDENTITY_DIR)
+    if not d.exists():
+        return []
+    results: list[dict] = []
+    for p in d.glob("*.json"):
+        try:
+            results.append(json.loads(p.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, OSError):
+            continue
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Domain-wide-delegation (DWD) helpers
+# ---------------------------------------------------------------------------
+
+def _system_admin_domain() -> str:
+    """Lowercased domain part of GWS_VAULT_SYSTEM_ADMIN (after the last '@')."""
+    admin = GWS_VAULT_SYSTEM_ADMIN or ""
+    if "@" not in admin:
+        return ""
+    return admin.rsplit("@", 1)[1].strip().lower()
+
+
+def _dwd_allowed_domains() -> frozenset:
+    """Domains whose accounts DWD may act on, even without a vault identity.
+
+    Driven by ``GWS_VAULT_DWD_DOMAINS`` (comma-separated) when set; otherwise
+    defaults to the system admin's own domain. Anything outside this set is
+    never a valid DWD target (fail-closed) — the SA key cannot impersonate
+    accounts outside your Workspace anyway.
+    """
+    raw = os.environ.get("GWS_VAULT_DWD_DOMAINS", "").strip()
+    if raw:
+        return frozenset(d.strip().lower() for d in raw.split(",") if d.strip())
+    dom = _system_admin_domain()
+    return frozenset({dom}) if dom else frozenset()
+
+
+def _is_system_domain_email(addr: str) -> bool:
+    """True when *addr* looks like a mail address in an allowed DWD domain."""
+    a = str(addr or "").strip()
+    if "@" not in a or " " in a:
+        return False
+    local, _, domain = a.partition("@")
+    if not local or not domain:
+        return False
+    return domain.strip().lower() in _dwd_allowed_domains()
+
+
+def _identity_is_admin(rec: dict) -> bool:
+    """True when an identity record is vault-admin (role or permission)."""
+    perms = rec.get("permissions", {}) or {}
+    return rec.get("role") == "admin" or perms.get("vault_admin") is True
+
+
+def _find_identity(uid_or_email: str) -> dict | None:
+    """Locate an identity record by canonical user_id OR any identities.email.
+
+    Returns the first matching record, or None. Used to resolve the
+    ``session_uid`` of a get_gws_credentials caller.
+    """
+    needle = str(uid_or_email or "").strip().lower()
+    if not needle:
+        return None
+    for rec in _scan_identities():
+        if str(rec.get("user_id", "")).strip().lower() == needle:
+            return rec
+        for e in rec.get("identities", {}).get("email", []) or []:
+            if str(e).strip().lower() == needle:
+                return rec
+    return None
+
+
+def _resolve_target_email(target: str) -> tuple[dict | None, str | None, str | None]:
+    """Resolve a DWD ``target`` to (record, user_id, email).
+
+    Resolution order (fail-closed):
+      1. Exact match of ``target`` against any identity's ``identities.email``.
+      2. Case-insensitive substring match against ``name``. A substring may
+         match several records -> ambiguous; nothing is returned.
+      3. Nothing matched -> not_found.
+
+    When a record is matched by name and it has multiple emails, prefer one
+    ending in the system domain (derived from GWS_VAULT_SYSTEM_ADMIN);
+    otherwise use the first email on the record. Returns (None, None, None)
+    when the target cannot be resolved to a usable email.
+    """
+    needle = str(target or "").strip()
+    if not needle:
+        return None, None, None
+    needle_l = needle.lower()
+    sys_domain = _system_admin_domain()
+
+    for rec in _scan_identities():
+        emails = rec.get("identities", {}).get("email", []) or []
+        for e in emails:
+            if str(e).strip().lower() == needle_l:
+                return rec, rec.get("user_id", ""), str(e).strip()
+
+    name_matches = [
+        rec for rec in _scan_identities()
+        if needle_l in str(rec.get("name", "") or "").lower()
+    ]
+    if len(name_matches) != 1:
+        return None, None, None  # zero, or ambiguous (multiple names match)
+
+    rec = name_matches[0]
+    emails = rec.get("identities", {}).get("email", []) or []
+    if not emails:
+        return None, None, None
+    chosen = emails[0]
+    if len(emails) > 1 and sys_domain:
+        for e in emails:
+            if str(e).strip().lower().endswith("@" + sys_domain):
+                chosen = e
+                break
+    return rec, rec.get("user_id", ""), str(chosen).strip()
+
+
+def _normalize_phone(raw: str) -> str:
+    """Normalize a phone number to a digits-only key for UNIQUENESS
+    COMPARISON only -- the value as typed by the admin is still what gets
+    stored/displayed verbatim; this is never written back.
+
+    2026-07-30 product decision: phone numbers must be globally unique
+    across every user's profile ``phone`` field AND every user's
+    ``identities.phone`` list (see ``add_identity``'s phone-conflict check
+    below). Since the same real-world number can be entered with or
+    without the ISD/country code (e.g. "9876543210" vs "+919876543210" vs
+    "919876543210"), compare a normalized form instead of the raw string:
+    strip everything but digits, and if what's left is a bare 10-digit
+    number (no country code), assume India and prepend "91". Anything
+    else (already has a country code, or an unexpected length) is left
+    as-is -- this is a deliberately simple heuristic, not full E.164
+    validation for every country.
+    """
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 10:
+        digits = "91" + digits
+    return digits
+
+
+def _phone_conflict_owner(user_id: str, phone_value: str) -> str | None:
+    """Return the OTHER user_id that already owns *phone_value* (as their
+    profile ``phone`` field or an entry in their ``identities.phone``
+    list), comparing normalized numbers per ``_normalize_phone``.
+
+    Returns None if the number is unclaimed, or if it's only claimed by
+    *user_id* itself (a user may legitimately have the same number in both
+    their profile phone and their identities.phone list).
+    """
+    target = _normalize_phone(phone_value)
+    if not target:
+        return None
+    for rec in _scan_identities():
+        other_uid = rec.get("user_id")
+        if other_uid == user_id:
+            continue
+        if _normalize_phone(rec.get("phone") or "") == target:
+            return other_uid
+        for p in (rec.get("identities", {}).get("phone") or []):
+            if _normalize_phone(p) == target:
+                return other_uid
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Request handler
+# ---------------------------------------------------------------------------
+
+def _check_secret(req: dict) -> bool:
+    provided = req.get("vault_secret", "")
+    if not VAULT_SECRET:
+        logger.warning("GWS_VAULT_SECRET not set — write operations disabled")
+        return False
+    return bool(provided) and provided == VAULT_SECRET
+
+
+def _handle_password_request(req: dict, peer_uid: int) -> dict:
+    """All operations on the dedicated password socket. Deliberately does
+    NOT accept the OAuth vault secret — the Hermes agent container has that
+    secret and must never be able to read website passwords."""
+    op = req.get("op", "")
+    user_id = _extract_user_id(req)
+    try:
+        if op == "password_put":
+            if not _check_password_admin(req):
+                return {"ok": False, "error": "Unauthorized: password admin secret required"}
+            if not _valid_uid(user_id):
+                return {"ok": False, "error": "Invalid or missing user_id"}
+            domain = _normalize_domain(req.get("domain", ""))
+            username = str(req.get("username", "")).strip()
+            password = req.get("password")
+            if not username or not isinstance(password, str) or not password:
+                return {"ok": False, "error": "username and password are required"}
+            origins: list[str] = []
+            for o in (req.get("origins") or []):
+                n = _normalize_origin(o)
+                if n:
+                    origins.append(n)
+            for o in (f"https://{domain}", f"https://www.{domain}"):
+                if o not in origins:
+                    origins.append(o)
+            p = _password_path(user_id, domain)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.parent.chmod(0o700)
+            old = {}
+            if p.exists():
+                try:
+                    old = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    old = {}
+            now_iso = datetime.now(timezone.utc).isoformat()
+            nonce, ct = _password_encrypt(user_id, domain, username, password)
+            rec = {
+                "version": 1,
+                "user_id": user_id,
+                "domain": domain,
+                "origins": sorted(set(origins)),
+                "username": username,
+                "label": str(req.get("label", "")).strip()[:120],
+                "cipher": "aes-256-gcm",
+                "key_version": PASSWORD_KEY_VERSION,
+                "nonce": nonce,
+                "ciphertext": ct,
+                "created_at": old.get("created_at") or now_iso,
+                "updated_at": now_iso,
+                "last_used_at": old.get("last_used_at"),
+                "use_count": int(old.get("use_count", 0)),
+            }
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(p)
+            p.chmod(0o600)
+            _audit_password("put", user_id, domain, "ok", peer_uid)
+            return {"ok": True, "entry": _password_meta(rec)}
+
+        if op == "password_get":
+            if not _check_password_read(req):
+                return {"ok": False, "error": "Unauthorized: password read secret required"}
+            if not _valid_uid(user_id):
+                return {"ok": False, "error": "Invalid or missing user_id"}
+            if req.get("domain"):
+                rec = _load_password_entry(user_id, str(req["domain"]))
+            else:
+                rec = _match_password_entry(
+                    user_id, str(req.get("origin") or req.get("host") or "")
+                )
+            if not rec:
+                _audit_password("get", user_id,
+                                str(req.get("domain") or req.get("origin") or ""),
+                                "not_found", peer_uid)
+                return {"ok": False, "error": "not_found"}
+            if req.get("username") and str(req["username"]).strip() != rec.get("username"):
+                return {"ok": False, "error": "username_mismatch"}
+            password = _password_decrypt(rec)
+            req_id = secrets.token_hex(8)
+            _audit_password("get", user_id, rec["domain"], "ok", peer_uid, req_id)
+            return {
+                "ok": True,
+                "domain": rec["domain"],
+                "username": rec.get("username"),
+                "password": password,
+                "request_id": req_id,
+                "origins": rec.get("origins", []),
+            }
+
+        if op == "password_list":
+            if not _check_password_read(req):
+                return {"ok": False, "error": "Unauthorized: password read secret required"}
+            if not _valid_uid(user_id):
+                return {"ok": False, "error": "Invalid or missing user_id"}
+            out = []
+            d = _password_user_dir(user_id)
+            if d.exists():
+                for p in sorted(d.glob("*.json")):
+                    try:
+                        out.append(_password_meta(json.loads(p.read_text(encoding="utf-8"))))
+                    except Exception:
+                        pass
+            return {"ok": True, "entries": out}
+
+        if op == "password_delete":
+            if not _check_password_admin(req):
+                return {"ok": False, "error": "Unauthorized: password admin secret required"}
+            if not _valid_uid(user_id):
+                return {"ok": False, "error": "Invalid or missing user_id"}
+            domain = _normalize_domain(req.get("domain", ""))
+            p = _password_path(user_id, domain)
+            if p.exists():
+                p.unlink()
+            _audit_password("delete", user_id, domain, "ok", peer_uid)
+            return {"ok": True}
+
+        if op == "password_touch":
+            if not _check_password_read(req):
+                return {"ok": False, "error": "Unauthorized: password read secret required"}
+            if not _valid_uid(user_id):
+                return {"ok": False, "error": "Invalid or missing user_id"}
+            domain = _normalize_domain(req.get("domain", ""))
+            p = _password_path(user_id, domain)
+            if not p.exists():
+                return {"ok": False, "error": "not_found"}
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec["last_used_at"] = datetime.now(timezone.utc).isoformat()
+            rec["use_count"] = int(rec.get("use_count", 0)) + 1
+            p.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+            p.chmod(0o600)
+            _audit_password("touch", user_id, domain, str(req.get("result", "ok")),
+                            peer_uid, str(req.get("request_id") or "") or None)
+            return {"ok": True}
+
+        if op == "password_resolve":
+            if not _check_password_read(req):
+                return {"ok": False, "error": "Unauthorized: password read secret required"}
+            if not _valid_uid(user_id):
+                return {"ok": False, "error": "Invalid or missing user_id"}
+            rec = _match_password_entry(
+                user_id, str(req.get("origin") or req.get("host") or "")
+            )
+            if not rec:
+                return {"ok": False, "error": "not_found"}
+            return {"ok": True, "entry": _password_meta(rec)}
+
+        return {"ok": False, "error": f"Unknown password operation: {op!r}"}
+    except Exception as exc:  # noqa: BLE001
+        logger.error("password op failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+def handle_request(req: dict, peer_uid: int, socket_kind: str = "token") -> dict:
+    op = req.get("op", "")
+    user_id = _extract_user_id(req)
+    service = str(req.get("service", "")).strip().lower()
+
+    if socket_kind == "password":
+        return _handle_password_request(req, peer_uid)
+    if op.startswith("password_"):
+        return {"ok": False, "error": "Password operations require the password socket"}
+
+    # Ops that don't need a service name
+    # 2026-07-30: delete_user and search_identities were missing here --
+    # neither op uses/needs a `service` param, but the guard below was
+    # rejecting both with "Invalid or missing service name: ''" before
+    # they ever reached their own handlers. Found while cleaning up test
+    # data from the phone-uniqueness fix's live smoke test.
+    # 2026-09-09: get_gws_credentials takes a `target`, not a `service`.
+    _NO_SVC_OPS = frozenset((
+        "list_services", "resolve", "check_access", "add_identity",
+        "get_identity", "remove_identity", "list_identities", "delete_user",
+        "search_identities", "get_gws_credentials",
+    ))
+    if op not in _NO_SVC_OPS and not _valid_svc(service):
+        return {"ok": False, "error": f"Invalid or missing service name: {service!r}"}
+
+    if op == "get":
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        # Allow either matching session_uid (self-read) or vault_secret (admin read)
+        if not _check_secret(req):
+            session_uid = str(req.get("session_uid", "")).strip()
+            if not session_uid or session_uid != user_id:
+                logger.warning(
+                    "Denied get: session_uid=%r != user_id=%r (peer_uid=%d)",
+                    session_uid, user_id, peer_uid,
+                )
+                return {
+                    "ok": False,
+                    "error": "Unauthorized: session user does not match requested token owner",
+                }
+        try:
+            token_json = _token_path(user_id, service).read_text(encoding="utf-8")
+            logger.info(
+                "Token retrieved: user=%s service=%s (peer_uid=%d)",
+                user_id, service, peer_uid,
+            )
+            return {"ok": True, "token_json": token_json}
+        except FileNotFoundError:
+            return {
+                "ok": False,
+                "error": f"No {service} token for user {user_id}. Authorize first.",
+                "needs_auth": True,
+            }
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    elif op == "set":
+        if not _check_secret(req):
+            logger.warning("Denied set: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        token_json = req.get("token_json", "")
+        if not token_json:
+            return {"ok": False, "error": "token_json is required"}
+        try:
+            json.loads(token_json)  # validate JSON before storing
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "error": f"Invalid token_json: {exc}"}
+        try:
+            path = _token_path(user_id, service)
+            # Timestamp bookkeeping -- read any legacy mtime BEFORE the
+            # file is overwritten below (replace() bumps mtime to "now").
+            now = _utc_now_iso()
+            meta = _load_token_meta(user_id, service)
+            created = meta.get("created_at")
+            if created is None:
+                # Legacy token (no sidecar yet): the file's mtime is the
+                # best-known approximation of when it was generated.
+                try:
+                    created = datetime.fromtimestamp(
+                        path.stat().st_mtime, timezone.utc
+                    ).isoformat(timespec="seconds")
+                except OSError:
+                    created = now
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.chmod(0o700)
+            # Atomic write via temp file
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(token_json, encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+            _write_token_meta(user_id, service, {"created_at": created, "updated_at": now})
+            logger.info(
+                "Token stored: user=%s service=%s (peer_uid=%d)",
+                user_id, service, peer_uid,
+            )
+            return {"ok": True}
+        except Exception as exc:
+            logger.error("Failed to store token: user=%s service=%s: %s", user_id, service, exc)
+            return {"ok": False, "error": str(exc)}
+
+    elif op == "has_token":
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        # Accept either vault_secret (admin) or session_uid matching owner
+        if not _check_secret(req):
+            session_uid = str(req.get("session_uid", "")).strip()
+            if not session_uid or session_uid != user_id:
+                return {"ok": False, "error": "Unauthorized"}
+        try:
+            exists = _token_path(user_id, service).exists()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "has_token": exists}
+
+    elif op == "get_gws_credentials":
+        """Admin-only read of Google credentials for an arbitrary user.
+
+        FAIL CLOSED. See module docstring for the full contract.
+        """
+        session_uid = str(req.get("session_uid", "")).strip()
+        target = str(req.get("target", "")).strip()
+        if not session_uid:
+            return {"ok": False, "error": "session_uid is required"}
+        if not target:
+            return {"ok": False, "error": "target is required"}
+
+        # 1. Authorization: only vault admins may act on other users.
+        requester = _find_identity(session_uid)
+        if requester is None or not _identity_is_admin(requester):
+            logger.warning(
+                "Denied get_gws_credentials: session_uid=%r not admin (peer_uid=%d)",
+                session_uid, peer_uid,
+            )
+            return {"ok": False, "error": "Unauthorized: admin only"}
+
+        # 2. Resolve the target to a canonical email. Identity records are the
+        #    primary source, but an email in an allowed DWD domain is also a
+        #    valid target WITHOUT a vault identity — DWD acts on the account
+        #    directly, so a person who has no Hermes access needs no record
+        #    here. Everything outside the allowed domains is fail-closed.
+        rec, target_user_id, target_email = _resolve_target_email(target)
+        if rec is None:
+            if _is_system_domain_email(target):
+                target_user_id = target
+                target_email = target
+            else:
+                logger.info(
+                    "get_gws_credentials: target=%r unresolvable (peer_uid=%d requester=%s)",
+                    target, peer_uid, session_uid,
+                )
+                return {"ok": False, "error": f"No identity matches target {target!r}", "not_found": True}
+
+        # 3. Self-access (target is the session user) -> their own google token.
+        requester_emails = {
+            str(e).strip().lower() for e in requester.get("identities", {}).get("email", []) or []
+        }
+        is_self = (session_uid.lower() == target_email.lower()
+                   or target_email.lower() in requester_emails)
+        if is_self:
+            try:
+                token_json = _token_path(target_user_id, "google").read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return {
+                    "ok": True, "mode": "user", "user_id": target_user_id,
+                    "email": target_email, "needs_auth": True,
+                }
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {
+                "ok": True, "mode": "user", "user_id": target_user_id,
+                "email": target_email, "token_json": token_json,
+            }
+
+        # 4. Another user -> DWD via the system admin's service-account key.
+        try:
+            sa_json = _token_path(GWS_VAULT_SYSTEM_ADMIN, GWS_DWD_SERVICE).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {"ok": False, "error": "DWD credential not provisioned"}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        logger.info(
+            "DWD grant: peer_uid=%d requester=%s target=%s user_id=%s email=%s",
+            peer_uid, session_uid, target, target_user_id, target_email,
+        )
+        return {
+            "ok": True, "mode": "dwd", "user_id": target_user_id,
+            "email": target_email, "token_json": sa_json,
+        }
+
+    elif op == "delete":
+        if not _check_secret(req):
+            logger.warning("Denied delete: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        try:
+            path = _token_path(user_id, service)
+            deleted = False
+            if path.exists():
+                path.unlink()
+                deleted = True
+            _token_meta_path(user_id, service).unlink(missing_ok=True)
+            logger.info(
+                "Token deleted: user=%s service=%s existed=%s (peer_uid=%d)",
+                user_id, service, deleted, peer_uid,
+            )
+            return {"ok": True, "deleted": deleted}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    elif op == "list_services":
+        session_uid = str(req.get("session_uid", "")).strip()
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        if not session_uid or session_uid != user_id:
+            return {"ok": False, "error": "Unauthorized"}
+        user_dir = pathlib.Path(VAULT_TOKEN_DIR) / user_id
+        try:
+            entries = [p for p in user_dir.glob("*.json")] if user_dir.exists() else []
+        except Exception:
+            entries = []
+        services = []
+        token_meta = []
+        for p in entries:
+            svc = p.stem
+            services.append(svc)
+            meta = _load_token_meta(user_id, svc)
+            created = meta.get("created_at")
+            updated = meta.get("updated_at")
+            approx = False
+            if created is None or updated is None:
+                try:
+                    mtime = datetime.fromtimestamp(
+                        p.stat().st_mtime, timezone.utc
+                    ).isoformat(timespec="seconds")
+                except OSError:
+                    mtime = None
+                if created is None:
+                    created = mtime
+                    approx = True
+                if updated is None:
+                    updated = mtime
+            token_meta.append({
+                "service": svc,
+                "created_at": created,
+                "updated_at": updated,
+                "approx": approx,
+            })
+        token_meta.sort(key=lambda m: m["service"])
+        return {"ok": True, "services": sorted(services), "token_meta": token_meta}
+
+    # ── Identity operations ──────────────────────────────────────────────────
+
+    elif op == "resolve":
+        identity_type = str(req.get("identity_type", "")).strip().lower()
+        identity_value = str(req.get("identity_value", "")).strip()
+        if not identity_type or not identity_value:
+            return {"ok": False, "error": "identity_type and identity_value are required"}
+        # identity_type == "any": caller doesn't know/can't guess which bucket
+        # (telegram/email/slug/draas_user_id/...) the raw id belongs to --
+        # scan every bucket in every record instead of one named bucket.
+        # Added 2026-09-15 to fix OpenWebUI/SSO session ids (slugs/emails)
+        # silently failing resolution when only "telegram" was ever tried by
+        # callers upstream (tools/_user_registry.py). Purely additive: every
+        # existing typed call (identity_type="telegram"/"email"/etc.) below
+        # is completely unchanged.
+        if identity_type == "any":
+            for rec in _scan_identities():
+                ids = rec.get("identities", {})
+                for values in ids.values():
+                    if isinstance(values, list) and identity_value in values:
+                        return {"ok": True, "user_id": rec.get("user_id", "")}
+            logger.info(
+                "Resolve miss: type=any value=%s (peer_uid=%d)",
+                identity_value, peer_uid,
+            )
+            return {"ok": False, "error": f"Identity not found: any={identity_value}", "not_found": True}
+        for rec in _scan_identities():
+            ids = rec.get("identities", {})
+            values = ids.get(identity_type)
+            if isinstance(values, list) and identity_value in values:
+                return {"ok": True, "user_id": rec.get("user_id", "")}
+        logger.info(
+            "Resolve miss: type=%s value=%s (peer_uid=%d)",
+            identity_type, identity_value, peer_uid,
+        )
+        return {"ok": False, "error": f"Identity not found: {identity_type}={identity_value}", "not_found": True}
+
+    elif op == "check_access":
+        """Authorize a user for an app/channel. Fail-closed.
+
+        Requires ``vault_secret`` (admin/apps can call it). Returns
+        ``{"ok": True, "allowed": bool, "user_id": ...}`` where ``allowed``
+        is True ONLY when the identity resolves to a known user AND that
+        user is explicitly granted the app.
+
+        App semantics (single source of truth for app access):
+          - ``telegram`` / ``voice`` / ``chat`` / ``jobs``: granted iff
+            ``permissions.apps.<app> is True``.
+          - ``admin``: granted iff ``role == "admin"`` or
+            ``permissions.vault_admin is True``.
+          - any other app name: denied (unknown app).
+        Unknown identity, missing permissions, or missing app key all deny.
+        """
+        if not _check_secret(req):
+            logger.warning("Denied check_access: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        identity_type = str(req.get("identity_type", "")).strip().lower()
+        identity_value = str(req.get("identity_value", "")).strip()
+        app = str(req.get("app", "")).strip().lower()
+        if not identity_type or not identity_value or not app:
+            return {"ok": False, "error": "identity_type, identity_value and app are required"}
+
+        record = None
+        for rec in _scan_identities():
+            ids = rec.get("identities", {})
+            values = ids.get(identity_type)
+            if isinstance(values, list) and identity_value in values:
+                record = rec
+                break
+        if record is None:
+            logger.info(
+                "check_access deny: unknown_identity %s=%s app=%s (peer_uid=%d)",
+                identity_type, identity_value, app, peer_uid,
+            )
+            return {"ok": True, "allowed": False, "user_id": "", "reason": "unknown_identity"}
+
+        user_id = record.get("user_id", "")
+        permissions = record.get("permissions", {}) or {}
+        is_admin = record.get("role") == "admin" or permissions.get("vault_admin") is True
+        allowed = False
+        reason = "denied"
+        if app in ("telegram", "voice", "chat", "apps", "llm_gateway", "whatsapp", "jobs"):
+            apps = permissions.get("apps", {}) or {}
+            # Admins get all apps by default; employees need the explicit toggle.
+            if is_admin or apps.get(app) is True:
+                allowed = True
+                reason = "granted"
+        elif app == "admin":
+            if is_admin:
+                allowed = True
+                reason = "granted"
+        else:
+            reason = "unknown_app"
+        logger.info(
+            "check_access: %s=%s app=%s allowed=%s (%s) user=%s (peer_uid=%d)",
+            identity_type, identity_value, app, allowed, reason, user_id, peer_uid,
+        )
+        return {"ok": True, "allowed": allowed, "user_id": user_id, "reason": reason}
+
+    elif op == "add_identity":
+        if not _check_secret(req):
+            logger.warning("Denied add_identity: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        identity_type = str(req.get("identity_type", "")).strip().lower()
+        identity_value = str(req.get("identity_value", "")).strip()
+        if not identity_type or not identity_value:
+            return {"ok": False, "error": "identity_type and identity_value are required"}
+        name = req.get("name")
+        role = req.get("role")
+        permissions = req.get("permissions")
+        # App-specific fields (2026-07-18 users.json consolidation).
+        # Not identity/auth data -- gbrain_home/phone/contacts_sheet_id
+        # are per-user application metadata that used to live only in
+        # the file registry (tools/_user_registry.py). Migrating them
+        # here lets that data get the same admin-secret-gated write
+        # protection as everything else in the identity record, instead
+        # of sitting in a file the hermes OS user can write directly.
+        gbrain_home = req.get("gbrain_home")
+        phone = req.get("phone")
+        contacts_sheet_id = req.get("contacts_sheet_id")
+
+        # Phone numbers must be globally unique across the entire system --
+        # both as a user's profile `phone` field AND as an identities.phone
+        # entry -- for any user OTHER than this one. Same user may have the
+        # same number in both slots. Checked here (ahead of the generic
+        # identity_type/identity_value loop below) so it covers BOTH ways a
+        # phone number can be submitted: identity_type=="phone" (the
+        # generic "add identity" form) and the special `phone` app-metadata
+        # field (create/edit user forms) -- the generic loop below only
+        # covers the former and only against other users' identities.phone
+        # lists, not their profile phone field.
+        if identity_type == "phone":
+            owner = _phone_conflict_owner(user_id, identity_value)
+            if owner:
+                return {
+                    "ok": False,
+                    "error": f"Conflict: phone={identity_value} already belongs to user {owner}",
+                }
+        if phone is not None:
+            owner = _phone_conflict_owner(user_id, phone)
+            if owner:
+                return {
+                    "ok": False,
+                    "error": f"Conflict: phone={phone} already belongs to user {owner}",
+                }
+
+        # Check that identity_value doesn't already belong to another user
+        for rec in _scan_identities():
+            if rec.get("user_id") == user_id:
+                continue  # same user — skip conflict check
+            ids = rec.get("identities", {})
+            values = ids.get(identity_type)
+            if isinstance(values, list) and identity_value in values:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Conflict: {identity_type}={identity_value} already "
+                        f"belongs to user {rec['user_id']}"
+                    ),
+                }
+
+        # Load existing identity record or create a new one
+        existing = _load_identity(user_id)
+        existing.setdefault("identities", {})
+        existing.setdefault("user_id", user_id)
+        if name is not None:
+            existing["name"] = name
+        if role is not None:
+            existing["role"] = role
+        if permissions is not None:
+            existing["permissions"] = permissions
+        if gbrain_home is not None:
+            existing["gbrain_home"] = gbrain_home
+        if phone is not None:
+            existing["phone"] = phone
+            # Also add phone as a searchable identity type for resolve("phone", ...).
+            existing.setdefault("identities", {}).setdefault("phone", [])
+            if phone not in existing["identities"]["phone"]:
+                existing["identities"]["phone"].append(phone)
+        if contacts_sheet_id is not None:
+            existing["contacts_sheet_id"] = contacts_sheet_id
+
+        existing.setdefault("identities", {}).setdefault(identity_type, [])
+        if identity_value not in existing["identities"][identity_type]:
+            existing["identities"][identity_type].append(identity_value)
+
+        # Write atomically
+        try:
+            path = _identity_path(user_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.chmod(0o700)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+            logger.info(
+                "Identity stored: user=%s type=%s value=%s (peer_uid=%d)",
+                user_id, identity_type, identity_value, peer_uid,
+            )
+            return {"ok": True, "identity": existing}
+        except Exception as exc:
+            logger.error("Failed to store identity: user=%s: %s", user_id, exc)
+            return {"ok": False, "error": str(exc)}
+
+    elif op == "get_identity":
+        session_uid = str(req.get("session_uid", "")).strip()
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        if not session_uid or session_uid != user_id:
+            logger.warning(
+                "Denied get_identity: session_uid=%r != user_id=%r (peer_uid=%d)",
+                session_uid, user_id, peer_uid,
+            )
+            return {"ok": False, "error": "Unauthorized: session user does not match requested identity"}
+        identity = _load_identity(user_id)
+        if not identity:
+            return {"ok": False, "error": f"No identity record for user {user_id}", "not_found": True}
+        return {"ok": True, "identity": identity}
+
+    elif op == "remove_identity":
+        if not _check_secret(req):
+            logger.warning("Denied remove_identity: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+        identity_type = str(req.get("identity_type", "")).strip().lower()
+        identity_value = str(req.get("identity_value", "")).strip()
+        if not identity_type or not identity_value:
+            return {"ok": False, "error": "identity_type and identity_value are required"}
+        identity = _load_identity(user_id)
+        if not identity:
+            return {"ok": False, "error": f"No identity record for user {user_id}", "not_found": True}
+        ids = identity.get("identities", {})
+        values = ids.get(identity_type)
+        if not isinstance(values, list) or identity_value not in values:
+            return {"ok": False, "error": f"{identity_type}={identity_value} not found for user {user_id}", "not_found": True}
+        values.remove(identity_value)
+        if not values:
+            ids.pop(identity_type, None)
+        # Write atomically
+        try:
+            path = _identity_path(user_id)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(identity, indent=2), encoding="utf-8")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+            logger.info(
+                "Identity updated: user=%s removed %s=%s (peer_uid=%d)",
+                user_id, identity_type, identity_value, peer_uid,
+            )
+            return {"ok": True, "identity": identity}
+        except Exception as exc:
+            logger.error("Failed to update identity: user=%s: %s", user_id, exc)
+            return {"ok": False, "error": str(exc)}
+
+
+
+    elif op == "delete_user":
+        if not _check_secret(req):
+            logger.warning("Denied delete_user: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        if not _valid_uid(user_id):
+            return {"ok": False, "error": "Invalid or missing user_id"}
+
+        identity = _load_identity(user_id)
+        if not identity:
+            return {"ok": False, "error": f"No identity record for user {user_id}", "not_found": True}
+
+        # Remove identity file
+        _identity_path(user_id).unlink(missing_ok=True)
+
+        # Remove all token files for this user
+        user_token_dir = pathlib.Path(VAULT_TOKEN_DIR) / user_id
+        if user_token_dir.exists():
+            import shutil
+            shutil.rmtree(user_token_dir)
+
+        logger.info(
+            "User deleted: user=%s (peer_uid=%d)",
+            user_id, peer_uid,
+        )
+        return {"ok": True, "deleted": True}
+
+    elif op == "list_identities":
+        if not _check_secret(req):
+            logger.warning("Denied list_identities: invalid secret (peer_uid=%d)", peer_uid)
+            return {"ok": False, "error": "Unauthorized: invalid vault secret"}
+        try:
+            identities = _scan_identities()
+            summary = []
+            for rec in identities:
+                ids = rec.get("identities", {})
+                emails = ids.get("email", [])
+                telegrams = ids.get("telegram", [])
+                slugs = ids.get("slug", [])
+                summary.append({
+                    "user_id": rec.get("user_id", ""),
+                    "name": rec.get("name", ""),
+                    "email": emails[0] if emails else "",
+                    "emails": emails,
+                    "telegram": telegrams[0] if telegrams else "",
+                    "telegram_ids": telegrams,
+                    "slug": slugs[0] if slugs else "",
+                    "role": rec.get("role", "employee"),
+                    "permissions": rec.get("permissions", {}),
+                })
+            logger.info("list_identities: returned %d records (peer_uid=%d)", len(summary), peer_uid)
+            return {"ok": True, "identities": summary}
+        except Exception as exc:
+            logger.error("list_identities failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    elif op == "search_identities":
+        query = str(req.get("query", "")).strip().lower()
+        if not query:
+            return {"ok": False, "error": "query is required"}
+        identity_type = str(req.get("identity_type", "")).strip().lower() or None
+        try:
+            identities = _scan_identities()
+            results = []
+            for rec in identities:
+                name_raw = rec.get("name", "") or ""
+                phones_raw = rec.get("identities", {}).get("phone", [])
+                user_id = rec.get("user_id", "")
+                ql = query.lower()
+                # Match by name (partial, case-insensitive)
+                if (not identity_type or identity_type == "name") and ql in name_raw.lower():
+                    ids = rec.get("identities", {})
+                    results.append({
+                        "user_id": user_id,
+                        "name": name_raw,
+                        "phone": rec.get("phone", ""),
+                        "telegram_ids": ids.get("telegram", []),
+                        "emails": ids.get("email", []),
+                        "matched_field": "name",
+                    })
+                    continue
+                # Match by phone
+                if (not identity_type or identity_type == "phone"):
+                    clean_query = re.sub(r"\D", "", query)
+                    for p in phones_raw:
+                        if clean_query and clean_query == re.sub(r"\D", "", p):
+                            ids = rec.get("identities", {})
+                            results.append({
+                                "user_id": user_id,
+                                "name": name_raw,
+                                "phone": rec.get("phone", ""),
+                                "telegram_ids": ids.get("telegram", []),
+                                "emails": ids.get("email", []),
+                                "matched_field": "phone",
+                            })
+                            break
+            logger.info(
+                "search_identities: query=%r returned %d matches (peer_uid=%d)",
+                query, len(results), peer_uid,
+            )
+            return {"ok": True, "results": results}
+        except Exception as exc:
+            logger.error("search_identities failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    else:
+        return {"ok": False, "error": f"Unknown operation: {op!r}"}
+
+
+# ---------------------------------------------------------------------------
+# Socket server
+# ---------------------------------------------------------------------------
+
+def _get_peer_uid(conn: socket.socket) -> int:
+    """Get the UID of the connecting process via SO_PEERCRED (Linux only)."""
+    try:
+        cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        _pid, uid, _gid = struct.unpack("iII", cred)
+        return uid
+    except Exception:
+        return -1
+
+
+def _handle_connection(conn: socket.socket, socket_kind: str = "token") -> None:
+    peer_uid = _get_peer_uid(conn)
+    try:
+        buf = b""
+        conn.settimeout(10.0)
+        while b"\n" not in buf:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            if len(buf) > 2_000_000:
+                conn.sendall(
+                    (json.dumps({"ok": False, "error": "Request too large"}) + "\n").encode()
+                )
+                return
+        line = buf.split(b"\n", 1)[0]
+        req = json.loads(line.decode("utf-8"))
+        resp = handle_request(req, peer_uid, socket_kind=socket_kind)
+        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+    except json.JSONDecodeError as exc:
+        try:
+            conn.sendall(
+                (json.dumps({"ok": False, "error": f"Invalid JSON: {exc}"}) + "\n").encode()
+            )
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.error("Connection error (peer_uid=%d): %s", peer_uid, exc)
+        try:
+            conn.sendall(
+                (json.dumps({"ok": False, "error": str(exc)}) + "\n").encode()
+            )
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def main() -> None:
+    if not VAULT_SECRET:
+        logger.warning(
+            "GWS_VAULT_SECRET is not set — write operations (set/delete) will be disabled."
+        )
+
+    token_dir = pathlib.Path(VAULT_TOKEN_DIR)
+    token_dir.mkdir(parents=True, exist_ok=True)
+    token_dir.chmod(0o700)
+
+    identity_dir = pathlib.Path(VAULT_IDENTITY_DIR)
+    identity_dir.mkdir(parents=True, exist_ok=True)
+    identity_dir.chmod(0o700)
+
+    password_dir = pathlib.Path(VAULT_PASSWORD_DIR)
+    password_dir.mkdir(parents=True, exist_ok=True)
+    password_dir.chmod(0o700)
+
+    audit_dir = pathlib.Path(VAULT_AUDIT_DIR)
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_dir.chmod(0o700)
+
+    logger.info("Token Vault starting (token_dir=%s, password_dir=%s)", token_dir, password_dir)
+
+    if VAULT_PASSWORD_KEY:
+        threading.Thread(
+            target=_serve_socket,
+            args=(VAULT_PASSWORD_SOCKET_PATH, "password", 0o660),
+            daemon=True,
+        ).start()
+    else:
+        logger.warning(
+            "GWS_VAULT_PASSWORD_KEY is not set — encrypted password store disabled"
+        )
+
+    _serve_socket(VAULT_SOCKET_PATH, "token", 0o666)
+
+
+def _serve_socket(sock_path: str, socket_kind: str, mode: int) -> None:
+    p = pathlib.Path(sock_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        p.unlink()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(p))
+    # Token socket stays 0666 (existing clients); password socket is 0660
+    # and additionally requires a secret that the Hermes agent container
+    # does not have.
+    p.chmod(mode)
+    srv.listen(32)
+    logger.info("%s vault listening at %s (mode=%o)", socket_kind, p, mode)
+    try:
+        while True:
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(
+                    target=_handle_connection, args=(conn, socket_kind), daemon=True
+                ).start()
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:
+                logger.error("Accept error (%s): %s", socket_kind, exc)
+    finally:
+        srv.close()
+        try:
+            p.unlink()
+        except Exception:
+            pass
+        logger.info("%s vault stopped", socket_kind)
+
+
+if __name__ == "__main__":
+    main()

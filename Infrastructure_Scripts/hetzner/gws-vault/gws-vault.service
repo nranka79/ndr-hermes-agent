@@ -1,0 +1,30 @@
+[Unit]
+Description=GWS OAuth Token Vault
+After=network.target
+
+[Service]
+User=gws-vault
+Group=gws-vault
+EnvironmentFile=/etc/gws-vault.env
+ExecStart=/usr/local/bin/gws-vault-server
+# Legacy compatibility symlinks. The real sockets live one-per-directory
+# (token/, pw/) so consumers can bind-mount a DIRECTORY and survive the
+# unlink+rebind this daemon does on every start. These RELATIVE symlinks keep
+# /run/gws-vault/{vault,passwords}.sock working for host-side callers and for
+# hermes-apps, which needs both sockets and so mounts the parent directory.
+# Relative targets resolve inside the container too. Recreated every start
+# because /run is tmpfs. See Infrastructure_Scripts/hetzner/gws-vault/README.md.
+ExecStartPost=-/bin/ln -sfn token/vault.sock /run/gws-vault/vault.sock
+ExecStartPost=-/bin/ln -sfn pw/passwords.sock /run/gws-vault/passwords.sock
+Restart=always
+RestartSec=5
+RuntimeDirectory=gws-vault
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+PrivateTmp=true
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
