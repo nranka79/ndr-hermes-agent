@@ -1071,6 +1071,14 @@ if _config_path.exists():
                 os.environ["HERMES_MAX_ITERATIONS"] = str(_agent_cfg["max_turns"])
             if "gateway_timeout" in _agent_cfg:
                 os.environ["HERMES_AGENT_TIMEOUT"] = str(_agent_cfg["gateway_timeout"])
+            if "api_turn_idle_timeout" in _agent_cfg:
+                os.environ["HERMES_API_TURN_IDLE_SECONDS"] = str(_agent_cfg["api_turn_idle_timeout"])
+            if "api_turn_hard_timeout" in _agent_cfg:
+                os.environ["HERMES_API_MAX_TURN_SECONDS"] = str(_agent_cfg["api_turn_hard_timeout"])
+            if "api_turn_hard_timeout_delegating" in _agent_cfg:
+                os.environ["HERMES_API_MAX_TURN_SECONDS_DELEGATING"] = str(_agent_cfg["api_turn_hard_timeout_delegating"])
+            if "api_long_run_notify_seconds" in _agent_cfg:
+                os.environ["HERMES_API_LONG_RUN_NOTIFY_SECONDS"] = str(_agent_cfg["api_long_run_notify_seconds"])
             if "gateway_timeout_warning" in _agent_cfg:
                 os.environ["HERMES_AGENT_TIMEOUT_WARNING"] = str(_agent_cfg["gateway_timeout_warning"])
             if "gateway_notify_interval" in _agent_cfg:

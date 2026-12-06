@@ -815,6 +815,24 @@ DEFAULT_CONFIG = {
         # tools or receiving API responses.  Only fires when the agent has
         # been completely idle for this duration.  0 = unlimited.
         "gateway_timeout": 1800,
+        # Inactivity timeout for API-driven turns (Open WebUI / /v1 clients),
+        # in seconds.  Same semantics as gateway_timeout: an actively working
+        # turn is never stopped, and a turn blocked inside delegate_task is
+        # not judged on its own idleness at all.  0 = unlimited.
+        "api_turn_idle_timeout": 1800,
+        # Absolute ceiling for an API turn (seconds).  Backstop against a
+        # runaway tool-call loop, which inactivity alone cannot catch.
+        # 0 = unlimited.
+        "api_turn_hard_timeout": 7200,
+        # Absolute ceiling for an API turn that has used delegation
+        # (seconds).  Sticky once subagents have run, so the parent is not
+        # killed while writing the final answer from their results.
+        # 0 = unlimited.
+        "api_turn_hard_timeout_delegating": 21600,
+        # Notify the operator home channel when a detached API turn finishes
+        # after this many seconds.  Open WebUI only reconciles a detached run
+        # when the chat is reopened.  0 = never notify.
+        "api_long_run_notify_seconds": 600,
         # Graceful drain timeout for gateway stop/restart (seconds).
         # The gateway stops accepting new work, waits for running agents
         # to finish, then interrupts any remaining runs after the timeout.

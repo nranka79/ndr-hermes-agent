@@ -132,6 +132,163 @@ MAX_NORMALIZED_TEXT_LENGTH = 65_536  # 64 KB cap for normalized content parts
 MAX_CONTENT_LIST_SIZE = 1_000  # Max items when content is an array
 
 
+# ---------------------------------------------------------------------------
+# API turn watchdog
+# ---------------------------------------------------------------------------
+# API turns used to carry a flat wall-clock cap (HERMES_API_MAX_TURN_SECONDS,
+# 1800s) enforced with asyncio.wait_for.  That killed legitimate long work: a
+# parent blocked inside delegate_task while its children did the real work was
+# cut at 30 minutes and finalised with 0 chars, so Open WebUI showed an empty
+# assistant bubble (Dec 2026 "litigation reply" incident).  The gateway path
+# (gateway/run.py) has always used an *inactivity* timeout instead -- an agent
+# that is actively calling tools may run for hours -- so this mirrors that,
+# keeping an absolute ceiling as the runaway backstop the flat cap provided.
+API_TURN_POLL_INTERVAL = 5.0            # seconds between watchdog checks
+API_TURN_PROGRESS_LOG_INTERVAL = 60.0   # seconds between liveness log lines
+API_TURN_INTERRUPT_GRACE = 30.0         # seconds to let a stopped turn unwind
+
+
+def _api_turn_float_env(name: str, default: float) -> float:
+    """Read an env var as float; unset/empty/malformed falls back to *default*.
+
+    Mirrors gateway/run.py's ``_float_env``: a typo in a limit must never
+    crash a turn.
+    """
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return float(default)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _agent_has_active_subagents(agent: Any) -> bool:
+    """True while *agent* is driving delegate_task children.
+
+    Same safe-by-default semantics as
+    ``GatewayRunner._agent_has_active_subagents`` (gateway/run.py): the value
+    must be a real collection, it is read under the agent's lock, and any
+    attribute/lock error reports False so a broken parent can never keep a
+    turn alive forever.
+    """
+    if agent is None:
+        return False
+    children = getattr(agent, "_active_children", None)
+    if not isinstance(children, (list, tuple, set)):
+        return False
+    if not children:
+        return False
+    lock = getattr(agent, "_active_children_lock", None)
+    try:
+        if lock is not None:
+            with lock:
+                return bool(children)
+        return bool(children)
+    except Exception:
+        return False
+
+
+def _turn_watchdog_verdict(
+    elapsed: float,
+    idle: float,
+    has_children: bool,
+    *,
+    idle_cap: float,
+    hard_cap: float,
+    hard_cap_delegating: float,
+    ever_delegated: bool = False,
+) -> Optional[str]:
+    """Decide whether an API turn should be stopped.  Pure; no I/O.
+
+    Returns ``"idle"`` (stalled), ``"hard"`` (absolute ceiling reached) or
+    ``None`` (keep running).  Any cap <= 0 means "no limit".
+
+    Active subagents suppress the idle timer outright: the parent is
+    legitimately blocked inside delegate_task, and every child is bounded
+    independently by ``delegation.child_timeout_seconds``, so an orchestrator
+    must not be judged on its own idleness.  This deliberately does not rely on
+    the delegation heartbeat (tools/delegate_tool.py) keeping the parent's
+    activity timestamp fresh -- if that thread dies the turn still survives,
+    and a wedged child is still reclaimed by its own timeout, after which the
+    idle timer resumes.
+
+    ``ever_delegated`` makes the raised ceiling sticky for the rest of the
+    turn.  Without it, an orchestration that spent three hours on children
+    would be stopped the instant they were reclaimed -- i.e. exactly while the
+    parent writes the final answer from their results.
+    """
+    ceiling = (
+        hard_cap_delegating if (has_children or ever_delegated) else hard_cap
+    )
+    if ceiling > 0 and elapsed >= ceiling:
+        return "hard"
+    if has_children:
+        return None
+    if idle_cap > 0 and idle >= idle_cap:
+        return "idle"
+    return None
+
+
+def _format_turn_duration(seconds: float) -> str:
+    """Render a duration as ``Nm`` / ``Nh Nm`` for user-facing messages."""
+    total_minutes = int(max(0.0, seconds) // 60)
+    if total_minutes < 60:
+        return f"{total_minutes} min"
+    return f"{total_minutes // 60} h {total_minutes % 60:02d} min"
+
+
+def _turn_timeout_note(
+    verdict: str,
+    *,
+    elapsed: float,
+    idle: float,
+    limit: float,
+    activity: Optional[Dict[str, Any]] = None,
+    has_children: bool = False,
+) -> str:
+    """Build the user-facing explanation for a stopped turn.
+
+    Always returns non-empty text.  The old flat cap returned "" when the turn
+    had not streamed anything yet, which surfaced as a blank assistant message
+    with no error -- the single worst part of the Dec 2026 incident.
+    """
+    activity = activity or {}
+    tool = activity.get("current_tool")
+    iteration = activity.get("api_call_count", "?")
+    max_iterations = activity.get("max_iterations", "?")
+    where = (
+        f"stuck on tool `{tool}`" if tool
+        else f"last activity: {activity.get('last_activity_desc') or 'unknown'}"
+    )
+    if verdict == "idle":
+        head = (
+            f"⏱️ Turn stopped after {_format_turn_duration(elapsed)} "
+            f"— no activity for {_format_turn_duration(idle)} "
+            f"({where}, iteration {iteration}/{max_iterations})."
+        )
+        knob = (
+            "To allow longer stalls set `agent.api_turn_idle_timeout` in "
+            "config.yaml (seconds, 0 = no limit)."
+        )
+    else:
+        head = (
+            f"⏱️ Turn stopped at its absolute ceiling of "
+            f"{_format_turn_duration(limit)} ({where}, iteration "
+            f"{iteration}/{max_iterations}, subagents active: "
+            f"{'yes' if has_children else 'no'})."
+        )
+        knob = (
+            "To raise it set `agent.api_turn_hard_timeout` (or "
+            "`agent.api_turn_hard_timeout_delegating`, used while subagents "
+            "are running) in config.yaml."
+        )
+    return (
+        f"{head}\n\nAny work already completed is above; nothing else was "
+        f"saved for this turn. {knob}"
+    )
+
+
 def _coerce_port(value: Any, default: int = DEFAULT_PORT) -> int:
     """Parse a listen port without letting malformed env/config values crash startup."""
     try:
@@ -2431,78 +2588,171 @@ class APIServerAdapter(BasePlatformAdapter):
             # The structured callbacks are strictly richer (they carry the
             # tool_call id), so they own the chat-completions SSE channel.
             agent_ref = [None]
-            # Hard wall-clock cap for API-driven turns.  Open WebUI chat
-            # turns are the ones that historically ran away (90 iterations /
-            # 3 hours after a client disconnect).  0 disables the cap.
-            try:
-                _api_turn_cap = float(os.getenv("HERMES_API_MAX_TURN_SECONDS", "1800") or 0)
-            except (TypeError, ValueError):
-                _api_turn_cap = 1800.0
+            # Turn limits -- see the API turn watchdog helpers at the top of
+            # this module.  Stop on inactivity, never while subagents are
+            # running, with an absolute ceiling as the runaway backstop.  Each
+            # limit is independently disabled by setting it to 0.
+            _api_idle_cap = _api_turn_float_env(
+                "HERMES_API_TURN_IDLE_SECONDS", 1800.0
+            )
+            _api_hard_cap = _api_turn_float_env(
+                "HERMES_API_MAX_TURN_SECONDS", 7200.0
+            )
+            _api_hard_cap_delegating = _api_turn_float_env(
+                "HERMES_API_MAX_TURN_SECONDS_DELEGATING", 21600.0
+            )
+
+            def _start_agent():
+                return self._run_agent(
+                    user_message=user_message,
+                    conversation_history=history,
+                    ephemeral_system_prompt=system_prompt,
+                    session_id=session_id,
+                    stream_delta_callback=_on_delta,
+                    tool_start_callback=_on_tool_start,
+                    tool_complete_callback=_on_tool_complete,
+                    agent_ref=agent_ref,
+                    gateway_session_key=gateway_session_key,
+                    user_id=_user_id,
+                )
 
             async def _run_agent_turn():
-                if _api_turn_cap <= 0:
-                    return await self._run_agent(
-                        user_message=user_message,
-                        conversation_history=history,
-                        ephemeral_system_prompt=system_prompt,
-                        session_id=session_id,
-                        stream_delta_callback=_on_delta,
-                        tool_start_callback=_on_tool_start,
-                        tool_complete_callback=_on_tool_complete,
-                        agent_ref=agent_ref,
-                        gateway_session_key=gateway_session_key,
-                        user_id=_user_id,
+                if (_api_idle_cap <= 0 and _api_hard_cap <= 0
+                        and _api_hard_cap_delegating <= 0):
+                    return await _start_agent()
+
+                _started = time.monotonic()
+                _inner = asyncio.ensure_future(_start_agent())
+                _next_log = _started + API_TURN_PROGRESS_LOG_INTERVAL
+                _activity: Dict[str, Any] = {}
+                _idle = 0.0
+                _has_children = False
+                _ever_delegated = False
+                _verdict: Optional[str] = None
+
+                while True:
+                    _done, _ = await asyncio.wait(
+                        {_inner}, timeout=API_TURN_POLL_INTERVAL
                     )
-                try:
-                    return await asyncio.wait_for(
-                        self._run_agent(
-                            user_message=user_message,
-                            conversation_history=history,
-                            ephemeral_system_prompt=system_prompt,
-                            session_id=session_id,
-                            stream_delta_callback=_on_delta,
-                            tool_start_callback=_on_tool_start,
-                            tool_complete_callback=_on_tool_complete,
-                            agent_ref=agent_ref,
-                            gateway_session_key=gateway_session_key,
-                            user_id=_user_id,
-                        ),
-                        timeout=_api_turn_cap,
-                    )
-                except asyncio.TimeoutError:
-                    agent = agent_ref[0] if agent_ref else None
-                    if agent is not None:
+                    if _done:
+                        return _inner.result()
+
+                    _agent = agent_ref[0] if agent_ref else None
+                    _activity = {}
+                    if _agent is not None and hasattr(_agent, "get_activity_summary"):
                         try:
-                            agent.interrupt(
-                                "API turn exceeded HERMES_API_MAX_TURN_SECONDS="
-                                f"{int(_api_turn_cap)}s"
-                            )
+                            _activity = _agent.get_activity_summary() or {}
                         except Exception:
-                            pass
-                    partial = ""
-                    if agent is not None:
-                        for _attr in (
-                            "_current_streamed_assistant_text",
-                            "_last_content_with_tools",
-                        ):
-                            try:
-                                _val = getattr(agent, _attr, "") or ""
-                            except Exception:
-                                _val = ""
-                            if isinstance(_val, str) and _val.strip():
-                                partial = _val
-                                break
-                    logger.warning(
-                        "[api_server] chat completion %s exceeded %.0fs; "
-                        "finalising partial turn (%d chars)",
-                        completion_id, _api_turn_cap, len(partial),
+                            _activity = {}
+                    try:
+                        _idle = float(_activity.get("seconds_since_activity", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        _idle = 0.0
+                    _has_children = _agent_has_active_subagents(_agent)
+                    _ever_delegated = _ever_delegated or _has_children
+                    _now = time.monotonic()
+                    _elapsed = _now - _started
+
+                    if _now >= _next_log:
+                        _next_log = _now + API_TURN_PROGRESS_LOG_INTERVAL
+                        logger.info(
+                            "[api_server] turn %s alive: elapsed=%.0fs idle=%.0fs "
+                            "subagents=%s tool=%s iteration=%s/%s",
+                            completion_id, _elapsed, _idle, _has_children,
+                            _activity.get("current_tool") or "none",
+                            _activity.get("api_call_count", "?"),
+                            _activity.get("max_iterations", "?"),
+                        )
+
+                    _verdict = _turn_watchdog_verdict(
+                        _elapsed, _idle, _has_children,
+                        idle_cap=_api_idle_cap,
+                        hard_cap=_api_hard_cap,
+                        hard_cap_delegating=_api_hard_cap_delegating,
+                        ever_delegated=_ever_delegated,
                     )
-                    return ({
-                        "final_response": partial,
-                        "completed": False,
-                        "partial": bool(partial),
-                        "error": f"turn exceeded {int(_api_turn_cap)}s",
-                    }, None)
+                    if _verdict:
+                        break
+
+                _elapsed = time.monotonic() - _started
+                _limit = _api_idle_cap
+                if _verdict == "hard":
+                    _limit = (
+                        _api_hard_cap_delegating
+                        if (_has_children or _ever_delegated)
+                        else _api_hard_cap
+                    )
+                _reason = (
+                    f"API turn hit absolute ceiling {int(_limit)}s"
+                    if _verdict == "hard"
+                    else f"API turn idle {int(_idle)}s (limit {int(_api_idle_cap)}s)"
+                )
+                logger.warning(
+                    "[api_server] chat completion %s stopped (%s): elapsed=%.0fs "
+                    "idle=%.0fs subagents=%s tool=%s iteration=%s/%s",
+                    completion_id, _reason, _elapsed, _idle, _has_children,
+                    _activity.get("current_tool") or "none",
+                    _activity.get("api_call_count", "?"),
+                    _activity.get("max_iterations", "?"),
+                )
+
+                _agent = agent_ref[0] if agent_ref else None
+                if _agent is not None:
+                    try:
+                        _agent.interrupt(_reason)
+                    except Exception:
+                        pass
+
+                _note = _turn_timeout_note(
+                    _verdict or "idle",
+                    elapsed=_elapsed,
+                    idle=_idle,
+                    limit=_limit,
+                    activity=_activity,
+                    has_children=_has_children,
+                )
+
+                # Let the interrupted turn unwind briefly so its own (partial)
+                # result is used instead of racing it to the RunStore.
+                _done, _ = await asyncio.wait(
+                    {_inner}, timeout=API_TURN_INTERRUPT_GRACE
+                )
+                if _done:
+                    try:
+                        _result, _usage = _inner.result()
+                    except Exception:
+                        _result, _usage = None, None
+                    if isinstance(_result, dict):
+                        _text = str(_result.get("final_response") or "")
+                        _result["final_response"] = (
+                            f"{_text.rstrip()}\n\n{_note}" if _text.strip() else _note
+                        )
+                        _result["completed"] = False
+                        _result["partial"] = bool(_text.strip())
+                        _result.setdefault("error", _reason)
+                        return (_result, _usage)
+
+                partial = ""
+                if _agent is not None:
+                    for _attr in (
+                        "_current_streamed_assistant_text",
+                        "_last_content_with_tools",
+                    ):
+                        try:
+                            _val = getattr(_agent, _attr, "") or ""
+                        except Exception:
+                            _val = ""
+                        if isinstance(_val, str) and _val.strip():
+                            partial = _val
+                            break
+                return ({
+                    "final_response": (
+                        f"{partial.rstrip()}\n\n{_note}" if partial.strip() else _note
+                    ),
+                    "completed": False,
+                    "partial": bool(partial.strip()),
+                    "error": _reason,
+                }, None)
 
             agent_task = asyncio.ensure_future(_run_agent_turn())
             # Ensure SSE drain loops can terminate without relying on polling
@@ -2781,6 +3031,20 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return web.json_response(response_data, headers=response_headers)
 
+    @staticmethod
+    def _unstreamed_final_text(final_response, sent: str, sent_since_tool: str) -> str:
+        """Return the final response if the client has not received it, else "".
+
+        Conservative: any text after the last tool event is taken to be the
+        answer, so a lightly post-processed response is never sent twice.
+        """
+        final = final_response.strip() if isinstance(final_response, str) else ""
+        if not final or sent_since_tool.strip():
+            return ""
+        if " ".join(final.split()) in " ".join(sent.split()):
+            return ""
+        return final
+
     async def _write_sse_chat_completion(
         self, request: "web.Request", completion_id: str, model: str,
         created: int, stream_q, agent_task, agent_ref=None, session_id: str = None,
@@ -2824,6 +3088,13 @@ class APIServerAdapter(BasePlatformAdapter):
             await response.write(f"data: {json.dumps(role_chunk)}\n\n".encode())
             last_activity = time.monotonic()
 
+            # Text sent so far, and text sent since the last tool event.  Used
+            # after the turn to spot a final_response that never went through
+            # the delta callback (e.g. the iteration-cap summary, which is a
+            # non-streaming call).
+            _sent_text: list = []
+            _sent_since_tool: list = []
+
             # Helper — route a queue item to the correct SSE event.
             async def _emit(item):
                 """Write a single queue item to the SSE stream.
@@ -2837,10 +3108,14 @@ class APIServerAdapter(BasePlatformAdapter):
                 """
                 if isinstance(item, tuple) and len(item) == 2 and item[0] == "__tool_progress__":
                     event_data = json.dumps(item[1])
+                    _sent_since_tool.clear()
                     await response.write(
                         f"event: hermes.tool.progress\ndata: {event_data}\n\n".encode()
                     )
                 else:
+                    if isinstance(item, str):
+                        _sent_text.append(item)
+                        _sent_since_tool.append(item)
                     content_chunk = {
                         "id": completion_id, "object": "chat.completion.chunk",
                         "created": created, "model": model,
@@ -2877,6 +3152,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 last_activity = await _emit(delta)
 
             # Get usage from completed agent
+            result = None
             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             try:
                 result, agent_usage = await agent_task
@@ -2905,6 +3181,19 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 logger.warning("Agent task %s failed, usage data lost: %s", completion_id, exc)
 
+            if isinstance(result, dict):
+                _unsent = self._unstreamed_final_text(
+                    result.get("final_response"),
+                    "".join(_sent_text),
+                    "".join(_sent_since_tool),
+                )
+                if _unsent:
+                    logger.info(
+                        "[api_server] %s: sending unstreamed final response (%d chars)",
+                        completion_id, len(_unsent),
+                    )
+                    await _emit(("\n\n" if _sent_text else "") + _unsent)
+
             # Finish chunk
             finish_chunk = {
                 "id": completion_id, "object": "chat.completion.chunk",
@@ -2929,6 +3218,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     agent_ref=agent_ref,
                     session_id=session_id,
                     label="SSE client disconnected",
+                    started_ts=created,
                 )
                 logger.info(
                     "SSE client disconnected; detached agent task %s "
@@ -4702,6 +4992,69 @@ class APIServerAdapter(BasePlatformAdapter):
                 return val
         return ""
 
+    async def _notify_long_run_finished(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        elapsed: float,
+        chars: int,
+    ) -> None:
+        """Tell the operator on Telegram that a long detached turn has landed.
+
+        Open WebUI only reconciles a detached run the next time that chat is
+        opened (``_reconcile_pending_hermes_runs``), so a 40-minute answer can
+        sit in the RunStore unseen for hours.  Best-effort by design: every
+        failure is logged at debug and swallowed, because a notification must
+        never affect the run it reports on.
+        """
+        try:
+            threshold = _api_turn_float_env(
+                "HERMES_API_LONG_RUN_NOTIFY_SECONDS", 600.0
+            )
+            if threshold <= 0 or elapsed < threshold:
+                return
+            chat_id = os.getenv("TELEGRAM_HOME_CHANNEL", "").strip()
+            if not chat_id:
+                return
+            router = getattr(
+                getattr(self, "gateway_runner", None), "delivery_router", None
+            )
+            if router is None:
+                return
+            from gateway.delivery import DeliveryTarget
+
+            # DeliveryTarget.parse("telegram") leaves chat_id unset and
+            # _deliver_to_platform rejects that, so resolve the home channel
+            # here -- the same env vars cron delivery uses.
+            thread_id = os.getenv("TELEGRAM_HOME_CHANNEL_THREAD_ID", "").strip()
+            spec = (
+                "telegram:%s:%s" % (chat_id, thread_id) if thread_id
+                else "telegram:%s" % chat_id
+            )
+            verb = {
+                "completed": "finished",
+                "interrupted": "was stopped",
+                "failed": "failed",
+                "cancelled": "was cancelled",
+            }.get(status, status)
+            await router.deliver(
+                content=(
+                    "\U0001f552 Long chat turn %s after %s (%d chars). "
+                    "It is saved \u2014 open the chat in chat.ahfl.in to read it."
+                    % (verb, _format_turn_duration(elapsed), chars)
+                ),
+                targets=[DeliveryTarget.parse(spec)],
+                job_name="api_server long run",
+                metadata={"run_id": run_id},
+            )
+            logger.info(
+                "[api_server] notified operator about long run %s (%s, %.0fs)",
+                run_id, status, elapsed,
+            )
+        except Exception as exc:
+            logger.debug("[api_server] long-run notify skipped: %s", exc)
+
     def _detach_streaming_agent(
         self,
         run_id: str,
@@ -4709,6 +5062,7 @@ class APIServerAdapter(BasePlatformAdapter):
         agent_ref=None,
         session_id: str = "",
         label: str = "SSE client disconnected",
+        started_ts: Optional[float] = None,
     ) -> None:
         """Let a streaming turn finish server-side after the client vanished.
 
@@ -4740,6 +5094,8 @@ class APIServerAdapter(BasePlatformAdapter):
             self._set_run_status(run_id, "running", last_event="client.detached")
         except Exception:
             pass
+
+        _detached_at = time.monotonic()
 
         async def _finish():
             final_text = ""
@@ -4775,6 +5131,16 @@ class APIServerAdapter(BasePlatformAdapter):
                 "[api_server] detached run %s finished server-side "
                 "(status=%s, %d chars) after %s",
                 run_id, status, len(final_text or ""), label,
+            )
+            _elapsed = (
+                (time.time() - started_ts) if started_ts
+                else (time.monotonic() - _detached_at)
+            )
+            await self._notify_long_run_finished(
+                run_id,
+                status=status,
+                elapsed=_elapsed,
+                chars=len(final_text or ""),
             )
 
         try:
@@ -5617,14 +5983,18 @@ class APIServerAdapter(BasePlatformAdapter):
     async def _handle_gws_auth_callback(self, request: "web.Request") -> "web.Response":
         """GET /gws/auth/callback — receives OAuth code from Google, stores token.
 
-        The state parameter carries only the telegram_id (not a service name).
-        ``exchange_and_store`` auto-detects which Google account was authorized
-        by decoding the ``id_token`` JWT returned in the token exchange, looks
-        up the email in ``EMAIL_TO_SERVICE``, and stores under the correct
-        vault service key automatically.
+        Two flows share this route:
 
-        Unknown accounts are stored under a fallback key so the user never
-        needs to re-authorize — they just tell Hermes what service name to use.
+        * Core Workspace consent — the state parameter carries only the
+          telegram_id. ``exchange_and_store`` auto-detects which Google account
+          was authorized (id_token / Gmail profile), maps the email to the
+          correct vault service key, and stores there. Unknown accounts go to a
+          fallback key.
+        * Google Health consent — a SEPARATE grant (Google rejects
+          googlehealth.* mixed with non-Health scopes). The state is HMAC-signed
+          ``<tid>:health:<service>:<sig>``; the handler re-checks the admin
+          permission and stores under ``<service>-health`` (see
+          ``_handle_gws_health_exchange``).
         """
         code = request.rel_url.query.get("code", "")
         raw_state = request.rel_url.query.get("state", "")
@@ -5639,12 +6009,35 @@ class APIServerAdapter(BasePlatformAdapter):
             )
 
         telegram_id = raw_state.strip()
+        health_svc = None
+
+        # Health consent carries an HMAC-signed state: <tid>:health:<service>:<sig>.
+        # A tampered/forged state fails signature verification and is rejected
+        # (never mis-file a health token under an account the admin didn't permit).
+        if ":health:" in raw_state:
+            try:
+                from tools.gws_auth import parse_health_state
+                parsed = parse_health_state(raw_state)
+            except Exception:
+                logger.exception("GWS health callback: state parse error")
+                parsed = None
+            if parsed is None:
+                logger.warning("GWS health callback: invalid/unsigned state")
+                return web.Response(
+                    content_type="text/html",
+                    text="<h1>Authorization failed</h1><p>Invalid authorization state. "
+                         "Start the Google Health authorization again from Telegram.</p>",
+                )
+            telegram_id, health_svc = parsed
 
         # Set session context so exchange_and_store can derive identity
         # from the session rather than from a caller-supplied parameter.
         from gateway.session_context import set_session_vars, clear_session_vars
         tokens = set_session_vars(user_id=telegram_id)
         try:
+            if health_svc is not None:
+                return await self._handle_gws_health_exchange(telegram_id, health_svc, code)
+
             from tools.gws_auth import exchange_and_store as _exchange_and_store
 
             result = _exchange_and_store(code)
@@ -5691,6 +6084,70 @@ class APIServerAdapter(BasePlatformAdapter):
             )
         finally:
             clear_session_vars(tokens)
+
+    async def _handle_gws_health_exchange(self, telegram_id: str, service_name: str,
+                                          code: str) -> "web.Response":
+        """Complete a HEALTH-ONLY consent (separate token under ``<service>-health``).
+
+        Called from :meth:`_handle_gws_auth_callback` with the already-verified
+        signed state. Re-checks the admin permission (``permissions.google_health``)
+        here as well, so a validly-signed state can still only file a health token
+        for an account an admin actually permitted for this user.
+        """
+        import re as _re
+
+        def _notify(text: str) -> None:
+            try:
+                asyncio.create_task(self._notify_telegram_user(telegram_id, text))
+            except Exception:
+                logger.debug("GWS health callback: notify failed", exc_info=True)
+
+        if not _re.match(r"^[a-z][a-z0-9-]{0,49}$", service_name or ""):
+            logger.warning("GWS health callback: bad service name %r", service_name)
+            return web.Response(
+                content_type="text/html",
+                text="<h1>Authorization failed</h1><p>Invalid service name.</p>",
+            )
+
+        allowed, reason = False, ""
+        try:
+            from tools.gws_auth import canonical_uid
+            from tools import gws_vault_client as vault
+            uid = canonical_uid(telegram_id)
+            identity = vault.get_identity(uid, session_uid=uid) or {}
+            gh = ((identity.get("permissions") or {}).get("google_health") or {})
+            accounts = gh.get("accounts") or []
+            allowed = bool(gh.get("enabled")) and (service_name in accounts)
+            if not allowed:
+                reason = "Google Health authorization is not enabled for this account."
+        except Exception:
+            logger.exception("GWS health callback: permission check failed")
+            reason = "Could not verify the Health authorization permission."
+
+        if not allowed:
+            logger.warning(
+                "GWS health callback denied: user=%s service=%s (%s)",
+                telegram_id, service_name, reason,
+            )
+            _notify("Google Health authorization was not completed: " + reason)
+            return web.Response(
+                content_type="text/html",
+                text="<h1>Authorization not permitted</h1><p>%s</p>" % reason,
+            )
+
+        from tools.gws_auth import exchange_and_store_health
+        hsvc = exchange_and_store_health(code, service_name)
+        logger.info("GWS health token stored for telegram_id=%s service=%s", telegram_id, hsvc)
+        _notify(
+            "Google Health is now connected for "
+            + service_name.replace("google-", "", 1)
+            + ". Sleep, activity and vitals can be pulled."
+        )
+        return web.Response(
+            content_type="text/html",
+            text="<h1>Google Health authorized!</h1><p>Health data access is now "
+                 "connected. You can close this tab and return to Telegram.</p>",
+        )
 
     async def _handle_kelsa_auth_callback(self, request: "web.Request") -> "web.Response":
         """GET /kelsa/auth/callback — receives OAuth code from Kelsa, stores token.
