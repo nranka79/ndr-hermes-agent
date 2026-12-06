@@ -2579,14 +2579,65 @@ class APIServerAdapter(BasePlatformAdapter):
                     "status": "completed",
                 }))
 
+            # Relay ONLY sub-agent (delegate_task child) lifecycle events to
+            # the user as live reasoning/progress.  ``run_agent`` fires
+            # ``tool_progress_callback`` for the parent's own tools too, so we
+            # ignore everything except ``subagent.*``/``delegate.*`` to avoid
+            # duplicating the tool_start/tool_complete chips above.  Child
+            # events come from tools/delegate_tool.py
+            # ``_build_child_progress_callback`` and carry goal/task_index/
+            # task_count/tool_count identity kwargs.
+            _subagent_last_emit: dict = {}
+            _SUBAGENT_EMIT_MIN_INTERVAL = 2.5  # seconds, per sub-agent
+
+            def _on_subagent_progress(event_type, tool_name=None, preview=None, args=None, **kwargs):
+                if not isinstance(event_type, str):
+                    return
+                if not (
+                    event_type.startswith("subagent.")
+                    or event_type.startswith("subagent_")
+                    or event_type.startswith("delegate.")
+                ):
+                    return
+                goal = str(kwargs.get("goal") or "").strip()
+                idx = kwargs.get("task_index")
+                cnt = kwargs.get("task_count")
+                label = ""
+                if isinstance(idx, int) and isinstance(cnt, int) and cnt > 1:
+                    label = f"[{idx + 1}/{cnt}] "
+                short_goal = (goal[:60] + "\u2026") if len(goal) > 60 else goal
+                sid = str(kwargs.get("subagent_id") or short_goal or "subagent")
+                now = time.monotonic()
+                # Throttle high-frequency child events per sub-agent; always
+                # let start/complete through so every child appears and closes.
+                if event_type in ("subagent.tool", "subagent.thinking",
+                                  "subagent.progress", "subagent_progress"):
+                    if now - _subagent_last_emit.get(sid, 0.0) < _SUBAGENT_EMIT_MIN_INTERVAL:
+                        return
+                _subagent_last_emit[sid] = now
+                if event_type == "subagent.start":
+                    line = f"\U0001f500 {label}{short_goal} \u2014 started"
+                elif event_type == "subagent.complete":
+                    line = f"\u2705 {label}{short_goal} \u2014 done"
+                elif event_type == "subagent.thinking":
+                    line = f"\U0001f4ad {label}{short_goal}: {str(preview or '')[:80]}"
+                elif event_type in ("subagent.progress", "subagent_progress"):
+                    line = f"\U0001f500 {label}{short_goal}: {str(preview or '')[:80]}"
+                else:  # subagent.tool
+                    tool_count = kwargs.get("tool_count")
+                    tc = f" (tool {tool_count})" if tool_count else ""
+                    line = (f"\U0001f6e0 {label}{short_goal}: "
+                            f"{str(tool_name or '')} {str(preview or '')[:60]}{tc}")
+                _stream_q.put(("__progress__", line))
+
             # Start agent in background.  agent_ref is a mutable container
             # so the SSE writer can interrupt the agent on client disconnect.
             #
-            # ``tool_progress_callback`` is intentionally not wired here:
-            # it would duplicate every emit because ``run_agent`` fires it
-            # side-by-side with ``tool_start_callback``/``tool_complete_callback``.
-            # The structured callbacks are strictly richer (they carry the
-            # tool_call id), so they own the chat-completions SSE channel.
+            # ``tool_progress_callback`` is wired ONLY to relay sub-agent
+            # events (see _on_subagent_progress).  The parent's own tool
+            # start/complete are owned by tool_start_callback /
+            # tool_complete_callback above (richer: they carry the tool_call
+            # id), so the callback deliberately drops tool.started/completed.
             agent_ref = [None]
             # Turn limits -- see the API turn watchdog helpers at the top of
             # this module.  Stop on inactivity, never while subagents are
@@ -2611,6 +2662,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     stream_delta_callback=_on_delta,
                     tool_start_callback=_on_tool_start,
                     tool_complete_callback=_on_tool_complete,
+                    tool_progress_callback=_on_subagent_progress,
                     agent_ref=agent_ref,
                     gateway_session_key=gateway_session_key,
                     user_id=_user_id,
@@ -3106,7 +3158,19 @@ class APIServerAdapter(BasePlatformAdapter):
                 conversation history.  See #6972 for the original event,
                 #16588 for the ``toolCallId``/``status`` lifecycle fields.
                 """
-                if isinstance(item, tuple) and len(item) == 2 and item[0] == "__tool_progress__":
+                if isinstance(item, tuple) and len(item) == 2 and item[0] == "__progress__":
+                    # Sub-agent progress -> OpenAI ``reasoning_content`` delta.
+                    # Open WebUI renders this in its live, collapsible
+                    # reasoning block ("Thinking") without polluting the final
+                    # assistant answer.  Kept out of _sent_text/_sent_since_tool
+                    # so the final-response dedupe is unaffected.
+                    progress_chunk = {
+                        "id": completion_id, "object": "chat.completion.chunk",
+                        "created": created, "model": model,
+                        "choices": [{"index": 0, "delta": {"reasoning_content": str(item[1]) + "\n"}, "finish_reason": None}],
+                    }
+                    await response.write(f"data: {json.dumps(progress_chunk)}\n\n".encode())
+                elif isinstance(item, tuple) and len(item) == 2 and item[0] == "__tool_progress__":
                     event_data = json.dumps(item[1])
                     _sent_since_tool.clear()
                     await response.write(
@@ -5228,7 +5292,33 @@ class APIServerAdapter(BasePlatformAdapter):
                     "timestamp": ts,
                     "text": preview or "",
                 })
-            # _thinking and subagent_progress are intentionally not forwarded
+            elif isinstance(event_type, str) and (
+                event_type.startswith("subagent.")
+                or event_type.startswith("subagent_")
+                or event_type.startswith("delegate.")
+            ):
+                # Forward sub-agent lifecycle/progress from delegate_task
+                # children so durable-run clients (the SSE endpoint
+                # /v1/runs/{id}/events, pipes, CLI) can render live
+                # sub-agent activity.  Previously these were dropped; child
+                # events arrive via the parent agent's tool_progress_callback
+                # (delegate_tool.py _build_child_progress_callback) with
+                # goal/task_index/task_count/tool_count identity kwargs.
+                _push({
+                    "event": event_type,
+                    "run_id": run_id,
+                    "timestamp": ts,
+                    "subagent_id": kwargs.get("subagent_id"),
+                    "parent_id": kwargs.get("parent_id"),
+                    "goal": kwargs.get("goal"),
+                    "task_index": kwargs.get("task_index"),
+                    "task_count": kwargs.get("task_count"),
+                    "tool_count": kwargs.get("tool_count"),
+                    "tool": tool_name,
+                    "preview": preview,
+                    "status": kwargs.get("status"),
+                })
+            # _thinking stays off the wire; subagent.* now forwarded above.
 
         return _callback
 
