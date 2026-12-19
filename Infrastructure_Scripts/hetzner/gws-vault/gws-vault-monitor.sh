@@ -100,7 +100,28 @@ for t in $TARGETS; do
   [ "$(docker inspect -f "{{.State.Running}}" "$c")" = "true" ] || { problems+=("container $c is not running"); continue; }
   err="$(probe "$c" "$sock" "$u")"
   if [ -n "$err" ]; then
-    problems+=("$c cannot connect to $sock: $err")
+    if echo "$err" | grep -q "OCI runtime exec failed"; then
+      # docker exec itself failed -> NOT a vault problem. Usual cause: the
+      # container hit pids_limit (leaked/zombie processes). Report that.
+      pc="$(docker stats --no-stream --format "{{.PIDs}}" "$c" 2>/dev/null)"
+      pl="$(docker inspect -f "{{.HostConfig.PidsLimit}}" "$c" 2>/dev/null)"
+      problems+=("$c: docker exec failing (pids ${pc:-?}/${pl:-?}; likely PID limit exhausted by zombies, NOT a vault fault): ${err%%;*}")
+    else
+      problems+=("$c cannot connect to $sock: $err")
+    fi
+  fi
+done
+
+# --- PID headroom: early warning before docker exec / Chromium starts failing
+# browser-egress-1 hit its pids_limit on 2026-12-19 (zombie Chromium children
+# of a python PID 1). docker exec then fails, and Chromium cannot spawn helpers.
+PID_WARN_PCT=70
+for c in browser-egress-1; do
+  [ "$(docker inspect -f "{{.State.Running}}" "$c" 2>/dev/null)" = "true" ] || continue
+  pc="$(docker stats --no-stream --format "{{.PIDs}}" "$c" 2>/dev/null)"
+  pl="$(docker inspect -f "{{.HostConfig.PidsLimit}}" "$c" 2>/dev/null)"
+  if [ -n "$pc" ] && [ "${pl:-0}" -gt 0 ] 2>/dev/null && [ $(( pc * 100 / pl )) -ge "$PID_WARN_PCT" ]; then
+    problems+=("$c PIDs $pc/$pl (>=${PID_WARN_PCT}%) -- check for zombie/leaked processes: docker top $c")
   fi
 done
 

@@ -171,6 +171,20 @@ def _handle_smart_browser(args: dict, **_) -> str:
             result = json.loads(resp.read().decode())
         return json.dumps(result, ensure_ascii=False)
 
+    except urllib.error.HTTPError as exc:
+        # The sidecar answered with an error status. HTTPError subclasses
+        # URLError, so it used to be reported as "Sidecar unreachable: Not
+        # Found", hiding the real reason (e.g. no saved credential for site).
+        try:
+            detail = exc.read().decode()[:1000]
+        except Exception:
+            detail = ""
+        error = f"Sidecar returned HTTP {exc.code} ({exc.reason}): {detail}"
+        logger.error("smart_browser: %s", error)
+        return json.dumps({
+            "success": False, "result": None,
+            "steps_taken": 0, "attempts": 0, "error": error,
+        })
     except urllib.error.URLError as exc:
         error = f"Sidecar unreachable ({_SIDECAR_URL}): {exc.reason}"
         logger.error("smart_browser: %s", error)
