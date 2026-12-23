@@ -221,6 +221,23 @@ def _call(path: str, payload: Optional[dict] = None, method: str = "POST") -> tu
         return None, f"Unexpected error talking to the bridge: {type(exc).__name__}"
 
 
+def _sniff_mime(head: bytes) -> Optional[str]:
+    """Real media type from magic bytes, or None when unrecognised."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[4:8] == b"ftyp":
+        return "video/mp4"
+    if head.startswith(b"%PDF"):
+        return "application/pdf"
+    return None
+
+
 def _upload(path: str, kind: Optional[str] = None) -> tuple[Optional[dict], Optional[str]]:
     """Multipart upload of a local file (inside the Hermes container) -> staged mediaId."""
     import mimetypes
@@ -234,7 +251,13 @@ def _upload(path: str, kind: Optional[str] = None) -> tuple[Optional[dict], Opti
     size = os.path.getsize(path)
     if size > 64 * 1024 * 1024:
         return None, f"File is {size // 1024 // 1024} MB; the bridge caps documents at 64 MB and media at 16 MB."
-    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    with open(path, "rb") as _fh:
+        _head = _fh.read(16)
+    # 2026-12-22: sniff the real type from the file's first bytes. Extension-only guessing returned
+    # None for extensionless/odd names, so 40 Ranka Amber images (17+18 Dec) were uploaded as
+    # application/octet-stream and went out as imageMessage mimetype=application/octet-stream;
+    # WhatsApp accepted them but no client ever displayed them.
+    mime = _sniff_mime(_head) or mimetypes.guess_type(path)[0] or "application/octet-stream"
     boundary = f"----wa{uuid.uuid4().hex}"
     name = os.path.basename(path)
     parts = []
@@ -975,6 +998,38 @@ def _handle_send_greeting(args: Optional[dict], **_kw: Any) -> str:
     return tool_result(f"SENT (greeting, {k}): outbox {body.get('outboxId')} \u2014 {body.get('preview')}")
 
 
+def _handle_send_poll(args: Optional[dict], **_kw: Any) -> str:
+    args = args or {}
+    chat_id = (args.get("chatId") or "").strip()
+    name = (args.get("name") or "").strip()
+    options = [str(o).strip() for o in (args.get("options") or []) if str(o).strip()]
+    if not chat_id or not name:
+        return tool_error("chatId and name (the poll question) are required.")
+    if not 2 <= len(options) <= 12:
+        return tool_error("options must be 2-12 non-empty choices.")
+    if len(name) > 255 or any(len(o) > 100 for o in options):
+        return tool_error("Poll question max 255 chars; each option max 100 chars. Shorten them.")
+    if len(set(o.lower() for o in options)) != len(options):
+        return tool_error("Poll options must be unique.")
+    idem = (args.get("idempotencyKey") or "").strip()
+    if not idem or len(idem) < 8:
+        return tool_error("idempotencyKey is required (>= 8 chars).")
+    content: dict = {"type": "poll", "name": name, "values": options}
+    if args.get("selectableCount") is not None:
+        content["selectableCount"] = int(args["selectableCount"])
+    vault_id = _acting_vault_user_id()
+    if vault_id:
+        body, err = _call(
+            "/v1/messages/send_auto",
+            {"chatId": chat_id, "content": content, "idempotencyKey": idem, "actingVaultUserId": vault_id, "tool": "wa_send_poll"},
+        )
+    else:
+        body, err = _call("/v1/messages/draft", {"chatId": chat_id, "content": content, "idempotencyKey": idem, "tool": "wa_send_poll"})
+    if err:
+        return tool_error(err)
+    return _auto_send_result(body or {}, f"poll '{name[:40]}'")
+
+
 def _handle_send_contact(args: Optional[dict], **_kw: Any) -> str:
     args = args or {}
     chat_id = (args.get("chatId") or "").strip()
@@ -1518,6 +1573,29 @@ SEND_CONTACT_SCHEMA = {
     },
 }
 
+SEND_POLL_SCHEMA = {
+    "name": "wa_send_poll",
+    "description": (
+        "Send a REAL WhatsApp poll (tappable options, live vote counts) to a chat or group. Use this "
+        "whenever the user says poll/vote/survey -- NEVER write 'Poll:' plus options as plain text. "
+        "WhatsApp polls are text-only: they cannot carry pictures, so send the images with wa_send_media "
+        "first (caption each with its option label), then the poll. 2-12 options, each <=100 chars, "
+        "question <=255 chars. selectableCount: 1 = single choice (default), 0 = any number, N = up to N. "
+        "Same send/draft rule as wa_send_message (auto-send list = sent now, else drafted for approval)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "chatId": {"type": "string"},
+            "name": {"type": "string", "description": "The poll question."},
+            "options": {"type": "array", "items": {"type": "string"}, "description": "2-12 choices, each <=100 chars."},
+            "selectableCount": {"type": "integer", "description": "1 single choice (default); 0 unlimited; N up to N."},
+            "idempotencyKey": {"type": "string"},
+        },
+        "required": ["chatId", "name", "options", "idempotencyKey"],
+    },
+}
+
 SEND_NEW_NUMBER_SCHEMA = {
     "name": "wa_send_new_number",
     "description": (
@@ -1632,6 +1710,8 @@ registry.register(name="wa_send_greeting", toolset=TOOLSET, schema=SEND_GREETING
                   handler=_handle_send_greeting, emoji="\U0001F389")
 registry.register(name="wa_send_contact", toolset=TOOLSET, schema=SEND_CONTACT_SCHEMA,
                   handler=_handle_send_contact, emoji="\U0001F464")
+registry.register(name="wa_send_poll", toolset=TOOLSET, schema=SEND_POLL_SCHEMA,
+                  handler=_handle_send_poll, emoji="\U0001F4CA")
 registry.register(name="wa_send_new_number", toolset=TOOLSET, schema=SEND_NEW_NUMBER_SCHEMA,
                   handler=_handle_send_new_number, emoji="\U0001F195")
 registry.register(name="wa_message_action", toolset=TOOLSET, schema=MESSAGE_ACTION_SCHEMA,
