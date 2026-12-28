@@ -1,0 +1,7 @@
+[Unit]
+Description=Write vault "any address -> main email" map for apps without vault access (content-api)
+After=gws-vault.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/hermes/scripts/vault-email-aliases.py /opt/hermes/identity-map/email-aliases.json

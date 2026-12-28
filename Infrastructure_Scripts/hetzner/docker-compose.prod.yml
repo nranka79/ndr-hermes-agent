@@ -581,8 +581,14 @@ services:
       GOOGLE_CONTENT_CLIENT_ID: ${GOOGLE_CONTENT_CLIENT_ID}
       GOOGLE_CONTENT_CLIENT_SECRET: ${GOOGLE_CONTENT_CLIENT_SECRET}
       GOOGLE_CONTENT_REDIRECT_URI: ${GOOGLE_CONTENT_REDIRECT_URI}
+      # Any address of a vault user -> their one principal (app/identity.py).
+      # Map written every 2 min by vault-email-aliases.timer on the host;
+      # content-api never gets the vault socket (it hands out OAuth tokens).
+      DRA_CONTENT_EMAIL_ALIASES_FILE: /run/dra-identity/email-aliases.json
     volumes:
       - /srv/dra-content:/srv/dra-content
+      # Directory mount: the file is atomically replaced, a file mount would pin the old inode.
+      - /opt/hermes/identity-map:/run/dra-identity:ro
     ports:
       - "127.0.0.1:8650:8650"
     depends_on:

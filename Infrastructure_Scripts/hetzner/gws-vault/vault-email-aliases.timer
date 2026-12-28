@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh vault email alias map every 2 minutes
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=120
+AccuracySec=10
+Unit=vault-email-aliases.service
+
+[Install]
+WantedBy=timers.target
